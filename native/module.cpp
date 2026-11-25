@@ -4,29 +4,29 @@
 // process on the phone. Nothing happens unless the process being started belongs
 // to a package that has a file under /data/adb/spoofnewdev/targets/.
 //
-// What changes inside a target process
+// Everything is done with the JNI hooks of the Zygisk API, on native methods of
+// the framework. Nothing is injected into the app's Java code: no dex, no change
+// to its class loader, no worker thread. That keeps it out of the way of apps
+// compiled ahead of time, where replacing classes is not safe.
 //
-//   advertising id, app set id   The app's copies of the Play Services client
-//                                classes are shadowed: a small dex is put in
-//                                front of the app's own dex list, so the class
-//                                loader finds ours first. Ours return the
-//                                configured values.
-//   Widevine device id           The native method MediaDrm.getPropertyByteArray
-//                                is hooked through the Zygisk API. Only the
-//                                "deviceUniqueId" property is replaced.
-//   android id                   Not handled here. It comes from a per-app system
-//                                setting, which the module's command line tool
-//                                changes.
+//   advertising id     Play Services answers a Binder call with the id as a
+//                      string. BinderProxy's native transact swaps that string
+//                      for the configured one before the app reads the reply.
+//   app set id         Play Services delivers this one through a callback, in a
+//                      Binder transaction that enters the app. The callback's
+//                      interface is checked with Parcel.nativeEnforceInterface,
+//                      and the first string read after that is the id:
+//                      Parcel.nativeReadString16 swaps it.
+//   Widevine device id MediaDrm.getPropertyByteArray is replaced. Only the
+//                      "deviceUniqueId" property changes.
+//   android id         Not handled here. It comes from a per-app system setting,
+//                      which the module's command line tool changes.
 //
 // Order of events for a new app process
 //
 //   preAppSpecialize   Still zygote, root privileges: the module asks its root
 //                      companion whether the package is a target and, if so, for
-//                      its values. The dex bytes are read and the native hook is
-//                      installed.
-//   postAppSpecialize  Already inside the app's sandbox: a thread waits for the
-//                      app's class loader, puts the dex in front of it and hands
-//                      the values to the shadow classes.
+//                      its values. The hooks are installed right there.
 
 #include <android/log.h>
 
@@ -48,16 +48,31 @@ using zygisk::ModuleBase;
 namespace {
 
 constexpr char kLogTag[] = "SpoofNewDev";
+constexpr char kDataDir[] = "/data/adb/spoofnewdev";
 constexpr char kTargetDir[] = "/data/adb/spoofnewdev/targets";
-constexpr char kDexName[] = "classes.dex";
-constexpr char kBridgeClass[] = "io.spoofnewdev.Bridge";
+
+// Play Services names the Binder interfaces involved this way.
+constexpr char kAdvertisingDescriptor[] =
+    "com.google.android.gms.ads.identifier.internal.IAdvertisingIdService";
+constexpr char kAdvertisingDescriptorLegacy[] =
+    "com.google.android.gms.ads.identifier.service.IAdvertisingIdService";
+constexpr char kAppSetDescriptor[] = "com.google.android.gms.appset.internal.IAppSetService";
+constexpr char kAppSetCallbackDescriptor[] =
+    "com.google.android.gms.appset.internal.IAppSetIdCallback";
+
+// AIDL numbers the methods of an interface from 1. In both services the first
+// method is the one that asks for the id.
+constexpr jint kFirstMethod = 1;
+
+// A string in a Parcel is a 32-bit length followed by the characters in UTF-16.
+constexpr uint32_t kUuidLength = 36;
+constexpr size_t kUuidBytes = kUuidLength * 2;
+
+// How many Binder proxies have their interface descriptor remembered.
+constexpr size_t kDescriptorCacheSize = 16;
 
 // The Widevine device unique id is 32 bytes long.
 constexpr size_t kWidevineIdBytes = 32;
-
-// The worker thread polls the main thread every 2 ms, for up to 15 seconds.
-constexpr useconds_t kBindPollInterval = 2000;
-constexpr int kBindPollAttempts = 7500;
 
 // The values configured for the process being started. A field left empty is not spoofed.
 struct Identity {
@@ -65,15 +80,14 @@ struct Identity {
     std::string advertisingId;
     std::string appSetId;
     std::vector<jbyte> widevineId;
+    bool trace = false;
 
-    bool wantsDex() const {
+    bool wantsBinder() const {
         return !advertisingId.empty() || !appSetId.empty();
     }
 };
 
 Identity gIdentity;
-std::vector<jbyte> gDex;
-JavaVM *gVm = nullptr;
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, kLogTag, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, kLogTag, __VA_ARGS__)
@@ -104,22 +118,6 @@ std::string read_file(const char *path) {
         out.append(buffer, count);
     }
     fclose(file);
-    return out;
-}
-
-// whole file `name` inside the directory `dir_fd`, or empty when it cannot be read
-std::vector<jbyte> read_file_at(int dir_fd, const char *name) {
-    std::vector<jbyte> out;
-    int fd = openat(dir_fd, name, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        return out;
-    }
-    char buffer[65536];
-    ssize_t count;
-    while ((count = read(fd, buffer, sizeof(buffer))) > 0) {
-        out.insert(out.end(), buffer, buffer + count);
-    }
-    close(fd);
     return out;
 }
 
@@ -161,6 +159,24 @@ std::string utf8_of(JNIEnv *env, jstring value) {
     return out;
 }
 
+// whether a Java string is exactly the given UTF-8 text, by its UTF-16 units
+bool utf16_equals(JNIEnv *env, jstring value, const char *text) {
+    jsize expected = static_cast<jsize>(strlen(text));
+    if (value == nullptr || env->GetStringLength(value) != expected) {
+        return false;
+    }
+    const jchar *units = env->GetStringChars(value, nullptr);
+    if (units == nullptr) {
+        return false;
+    }
+    bool equal = true;
+    for (jsize i = 0; i < expected && equal; i++) {
+        equal = units[i] == static_cast<unsigned char>(text[i]);
+    }
+    env->ReleaseStringChars(value, units);
+    return equal;
+}
+
 int hex_digit(char c) {
     if (c >= '0' && c <= '9') {
         return c - '0';
@@ -191,7 +207,8 @@ std::vector<jbyte> decode_hex(const std::string &hex) {
     return out;
 }
 
-// the values configured for the process being started; fields stay empty when not configured
+// The values configured for the process being started; fields stay empty when not configured.
+// The device-wide ids come from the data directory, the per-app ones from the target's file.
 Identity parse_target(const std::string &process, const std::string &config) {
     Identity identity;
     identity.process = process;
@@ -202,14 +219,18 @@ Identity parse_target(const std::string &process, const std::string &config) {
     if (identity.widevineId.size() != kWidevineIdBytes) {
         identity.widevineId.clear();
     }
+    identity.trace = value_of(config, "trace") == "1";
     return identity;
 }
 
-// The configuration file of the process's package, or empty when the process is
-// not a target. The files live under /data/adb, which SELinux keeps the forked
-// zygote out of, so they are fetched through the module's root companion. A direct
-// read is tried afterwards, for the setups that do not need the companion.
+// The configuration of the process's package, or empty when the process is not a
+// target: the device-wide ids followed by the package's own file. The files live
+// under /data/adb, which SELinux keeps the forked zygote out of, so they are
+// fetched through the module's root companion. A direct read is tried afterwards,
+// for the setups that do not need the companion.
 std::string target_config(zygisk::Api *api, const std::string &process) {
+    std::string package = package_of(process);
+
     int socket = api->connectCompanion();
     if (socket >= 0) {
         std::string request = process + "\n";
@@ -227,14 +248,17 @@ std::string target_config(zygisk::Api *api, const std::string &process) {
             return reply.substr(2);
         }
     }
-    return read_file((std::string(kTargetDir) + "/" + package_of(process)).c_str());
+
+    std::string target = read_file((std::string(kTargetDir) + "/" + package).c_str());
+    std::string device = read_file((std::string(kDataDir) + "/device").c_str());
+    return target.empty() ? std::string() : device + "\n" + target;
 }
 
 } // namespace
 
 // companion_handler: answers, from a root process, whether a process is a target.
-// Request: the process name, in one line. Reply: "1\n" followed by the package's
-// configuration file, or "0\n" when the package is not a target.
+// Request: the process name, in one line. Reply: "1\n" followed by the device-wide
+// ids and the package's own file, or "0\n" when the package is not a target.
 void companion_handler(int socket) {
     std::string request;
     char buffer[256];
@@ -244,9 +268,10 @@ void companion_handler(int socket) {
         request.append(buffer, count);
     }
 
-    std::string config =
+    std::string target =
         read_file((std::string(kTargetDir) + "/" + package_of(trim(request))).c_str());
-    std::string reply = config.empty() ? "0\n" : "1\n" + config;
+    std::string device = read_file((std::string(kDataDir) + "/device").c_str());
+    std::string reply = target.empty() ? "0\n" : "1\n" + device + "\n" + target;
     write(socket, reply.data(), reply.size());
 }
 
@@ -267,7 +292,12 @@ jbyteArray get_property_byte_array(JNIEnv *env, jobject self, jstring name) {
     if (gIdentity.widevineId.empty() || name == nullptr || original == nullptr) {
         return original;
     }
-    if (utf8_of(env, name) != "deviceUniqueId") {
+    const char *property = env->GetStringUTFChars(name, nullptr);
+    bool is_device_id = property != nullptr && strcmp(property, "deviceUniqueId") == 0;
+    if (property != nullptr) {
+        env->ReleaseStringUTFChars(name, property);
+    }
+    if (!is_device_id) {
         return original;
     }
 
@@ -281,221 +311,292 @@ jbyteArray get_property_byte_array(JNIEnv *env, jobject self, jstring name) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Inside the app
+// Advertising id: the reply of a Play Services Binder service
 // ---------------------------------------------------------------------------------------------
 
-// Logs and clears a pending exception. Returns true when there was one.
-bool report_exception(JNIEnv *env, const char *what) {
-    if (!env->ExceptionCheck()) {
+// The native method behind IBinder.transact(int, Parcel, Parcel, int).
+using Transact = jboolean (*)(JNIEnv *, jobject, jint, jobject, jobject, jint);
+
+Transact gOriginalTransact = nullptr;
+
+// Members of the framework the hooks need. Resolved once, in preAppSpecialize,
+// where there is no Java frame on the stack.
+struct Framework {
+    jclass parcelClass = nullptr;
+    jmethodID marshall = nullptr;
+    jmethodID unmarshall = nullptr;
+    jmethodID setDataPosition = nullptr;
+    jmethodID getInterfaceDescriptor = nullptr;
+} gFramework;
+
+// Keeps a hook out of calls made from inside itself.
+thread_local bool gInsideHook = false;
+
+class InsideHook {
+  public:
+    InsideHook() : previous_(gInsideHook) {
+        gInsideHook = true;
+    }
+    ~InsideHook() {
+        gInsideHook = previous_;
+    }
+
+  private:
+    bool previous_;
+};
+
+// The interface descriptors asked so far, by proxy. Binder proxies live as long
+// as the connections that created them, so a handful of entries covers an app.
+struct DescriptorEntry {
+    jobject proxy = nullptr; // weak global reference
+    std::string descriptor;
+};
+
+DescriptorEntry gDescriptors[kDescriptorCacheSize];
+size_t gDescriptorNext = 0;
+pthread_mutex_t gDescriptorMutex = PTHREAD_MUTEX_INITIALIZER;
+
+class MutexLock {
+  public:
+    MutexLock() {
+        pthread_mutex_lock(&gDescriptorMutex);
+    }
+    ~MutexLock() {
+        pthread_mutex_unlock(&gDescriptorMutex);
+    }
+};
+
+std::string descriptor_of(JNIEnv *env, jobject proxy) {
+    {
+        MutexLock lock;
+        for (const DescriptorEntry &entry : gDescriptors) {
+            if (entry.proxy != nullptr && env->IsSameObject(proxy, entry.proxy)) {
+                return entry.descriptor;
+            }
+        }
+    }
+
+    std::string descriptor;
+    {
+        InsideHook inside;
+        auto value = (jstring)env->CallObjectMethod(proxy, gFramework.getInterfaceDescriptor);
+        descriptor = utf8_of(env, value);
+        env->DeleteLocalRef(value);
+    }
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return std::string();
+    }
+
+    MutexLock lock;
+    DescriptorEntry &entry = gDescriptors[gDescriptorNext];
+    gDescriptorNext = (gDescriptorNext + 1) % kDescriptorCacheSize;
+    if (entry.proxy != nullptr) {
+        env->DeleteWeakGlobalRef(entry.proxy);
+    }
+    entry.proxy = env->NewWeakGlobalRef(proxy);
+    entry.descriptor = descriptor;
+    return descriptor;
+}
+
+uint32_t read_u32(const std::vector<jbyte> &bytes, size_t at) {
+    return static_cast<uint8_t>(bytes[at]) | (static_cast<uint8_t>(bytes[at + 1]) << 8) |
+           (static_cast<uint8_t>(bytes[at + 2]) << 16) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(bytes[at + 3])) << 24);
+}
+
+char utf16_char(const std::vector<jbyte> &bytes, size_t at) {
+    return bytes[at + 1] == 0 ? static_cast<char>(bytes[at]) : '\0';
+}
+
+// A UUID as a Parcel string: the length, then 36 characters in UTF-16.
+bool is_uuid_at(const std::vector<jbyte> &bytes, size_t at) {
+    if (at + 4 + kUuidBytes > bytes.size() || read_u32(bytes, at) != kUuidLength) {
         return false;
     }
-    LOGE("%s: %s failed, exception follows", gIdentity.process.c_str(), what);
-    env->ExceptionDescribe();
-    env->ExceptionClear();
+    for (size_t i = 0; i < kUuidLength; i++) {
+        char c = utf16_char(bytes, at + 4 + 2 * i);
+        bool dash = i == 8 || i == 13 || i == 18 || i == 23;
+        if (dash ? c != '-' : hex_digit(c) < 0) {
+            return false;
+        }
+    }
     return true;
 }
 
-// The dex list of a class loader is not a public field. Called right after
-// attaching, with no Java frame on the stack, which is the context the runtime
-// treats as trusted.
-void lift_hidden_api_restrictions(JNIEnv *env) {
-    jclass vm_runtime_class = env->FindClass("dalvik/system/VMRuntime");
-    jmethodID get_runtime =
-        env->GetStaticMethodID(vm_runtime_class, "getRuntime", "()Ldalvik/system/VMRuntime;");
-    jobject runtime = env->CallStaticObjectMethod(vm_runtime_class, get_runtime);
-    jmethodID set_exemptions =
-        env->GetMethodID(vm_runtime_class, "setHiddenApiExemptions", "([Ljava/lang/String;)V");
-
-    jstring signature = env->NewStringUTF("L");
-    jobjectArray signatures = env->NewObjectArray(1, env->FindClass("java/lang/String"), signature);
-    env->CallVoidMethod(runtime, set_exemptions, signatures);
-
-    report_exception(env, "lifting the hidden API restrictions");
-}
-
-// the thread group every thread of the process belongs to
-jobject root_thread_group(JNIEnv *env, jobject thread) {
-    jclass thread_class = env->FindClass("java/lang/Thread");
-    jclass group_class = env->FindClass("java/lang/ThreadGroup");
-    jmethodID get_group =
-        env->GetMethodID(thread_class, "getThreadGroup", "()Ljava/lang/ThreadGroup;");
-    jmethodID get_parent = env->GetMethodID(group_class, "getParent", "()Ljava/lang/ThreadGroup;");
-
-    jobject group = env->CallObjectMethod(thread, get_group);
-    while (true) {
-        jobject parent = env->CallObjectMethod(group, get_parent);
-        if (env->ExceptionCheck() || parent == nullptr) {
-            env->ExceptionClear();
-            break;
-        }
-        group = parent;
+// Writes a 36-character string over the UUID at `at`. Same length, so nothing
+// else in the Parcel moves.
+void put_uuid(std::vector<jbyte> &bytes, size_t at, const std::string &id) {
+    for (size_t i = 0; i < kUuidLength && i < id.size(); i++) {
+        bytes[at + 4 + 2 * i] = static_cast<jbyte>(id[i]);
+        bytes[at + 4 + 2 * i + 1] = 0;
     }
-    return group;
 }
 
-// The class loader the main thread is bound to, as a global reference, or
-// nullptr when the app did not bind in time. The main thread carries the system
-// class loader until the app is bound; a different one is the app's.
-jobject wait_for_app_class_loader(JNIEnv *env) {
-    jclass thread_class = env->FindClass("java/lang/Thread");
-    jmethodID current_thread =
-        env->GetStaticMethodID(thread_class, "currentThread", "()Ljava/lang/Thread;");
-    jmethodID get_name = env->GetMethodID(thread_class, "getName", "()Ljava/lang/String;");
-    jmethodID get_loader =
-        env->GetMethodID(thread_class, "getContextClassLoader", "()Ljava/lang/ClassLoader;");
-    jclass group_class = env->FindClass("java/lang/ThreadGroup");
-    jmethodID active_count = env->GetMethodID(group_class, "activeCount", "()I");
-    jmethodID enumerate = env->GetMethodID(group_class, "enumerate", "([Ljava/lang/Thread;)I");
-
-    jclass loader_class = env->FindClass("java/lang/ClassLoader");
-    jmethodID get_system_loader =
-        env->GetStaticMethodID(loader_class, "getSystemClassLoader", "()Ljava/lang/ClassLoader;");
-    jobject system_loader =
-        env->NewGlobalRef(env->CallStaticObjectMethod(loader_class, get_system_loader));
-
-    jobject result = nullptr;
-    for (int attempt = 0; attempt < kBindPollAttempts && result == nullptr; attempt++) {
-        env->PushLocalFrame(64);
-
-        jobject me = env->CallStaticObjectMethod(thread_class, current_thread);
-        jobject group = root_thread_group(env, me);
-
-        // Threads may appear between the two calls, so ask for a few extra slots.
-        jint count = env->CallIntMethod(group, active_count) + 8;
-        jobjectArray threads = env->NewObjectArray(count, thread_class, nullptr);
-        env->CallIntMethod(group, enumerate, threads);
-
-        for (jint i = 0; i < count && result == nullptr; i++) {
-            jobject thread = env->GetObjectArrayElement(threads, i);
-            if (thread == nullptr ||
-                utf8_of(env, (jstring)env->CallObjectMethod(thread, get_name)) != "main") {
-                continue;
-            }
-            jobject loader = env->CallObjectMethod(thread, get_loader);
-            if (loader != nullptr && !env->IsSameObject(loader, system_loader)) {
-                result = env->NewGlobalRef(loader);
-            }
-        }
-
-        env->PopLocalFrame(nullptr);
-        if (result == nullptr) {
-            usleep(kBindPollInterval);
-        }
+std::string hex_head(const std::vector<jbyte> &bytes, size_t limit) {
+    std::string out;
+    char cell[4];
+    for (size_t i = 0; i < bytes.size() && i < limit; i++) {
+        snprintf(cell, sizeof(cell), "%02x", static_cast<uint8_t>(bytes[i]));
+        out += cell;
     }
-
-    env->DeleteGlobalRef(system_loader);
-    return result;
+    return out;
 }
 
-// value of an object field, looked up along the object's class chain
-jobject object_field(JNIEnv *env, jobject object, const char *name, const char *signature) {
-    jclass clazz = env->GetObjectClass(object);
-    jfieldID field = env->GetFieldID(clazz, name, signature);
-    env->DeleteLocalRef(clazz);
-    return field == nullptr ? nullptr : env->GetObjectField(object, field);
+// The bytes of a reply, or empty when the Parcel cannot be read.
+std::vector<jbyte> reply_bytes(JNIEnv *env, jobject reply) {
+    auto array = (jbyteArray)env->CallObjectMethod(reply, gFramework.marshall);
+    if (env->ExceptionCheck() || array == nullptr) {
+        env->ExceptionClear();
+        return std::vector<jbyte>();
+    }
+    jsize size = env->GetArrayLength(array);
+    std::vector<jbyte> bytes(size);
+    env->GetByteArrayRegion(array, 0, size, bytes.data());
+    env->DeleteLocalRef(array);
+    return bytes;
 }
 
-// Loads the module's dex next to the app's loader and moves its dex element to
-// the front of the app's own list, so that the shadow classes win any lookup.
-bool put_dex_in_front(JNIEnv *env, jobject app_loader) {
-    jsize size = static_cast<jsize>(gDex.size());
-    jbyteArray bytes = env->NewByteArray(size);
-    env->SetByteArrayRegion(bytes, 0, size, gDex.data());
-
-    jclass buffer_class = env->FindClass("java/nio/ByteBuffer");
-    jobject buffer = env->CallStaticObjectMethod(
-        buffer_class, env->GetStaticMethodID(buffer_class, "wrap", "([B)Ljava/nio/ByteBuffer;"),
-        bytes);
-
-    jclass memory_loader_class = env->FindClass("dalvik/system/InMemoryDexClassLoader");
-    jobject memory_loader =
-        env->NewObject(memory_loader_class,
-                       env->GetMethodID(memory_loader_class, "<init>",
-                                        "(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V"),
-                       buffer, app_loader);
-
-    jobject own_list = object_field(env, memory_loader, "pathList", "Ldalvik/system/DexPathList;");
-    jobject app_list = object_field(env, app_loader, "pathList", "Ldalvik/system/DexPathList;");
-    const char *elements_signature = "[Ldalvik/system/DexPathList$Element;";
-    auto own_elements =
-        (jobjectArray)object_field(env, own_list, "dexElements", elements_signature);
-    auto app_elements =
-        (jobjectArray)object_field(env, app_list, "dexElements", elements_signature);
-    if (report_exception(env, "reading the dex lists") || own_elements == nullptr ||
-        app_elements == nullptr) {
+// Swaps the UUID in a reply for the configured id. Returns true when it did.
+bool rewrite_reply(JNIEnv *env, jobject reply, const std::string &id) {
+    if (id.size() != kUuidLength) {
+        return false;
+    }
+    std::vector<jbyte> bytes = reply_bytes(env, reply);
+    if (bytes.empty()) {
         return false;
     }
 
-    jsize own_count = env->GetArrayLength(own_elements);
-    jsize app_count = env->GetArrayLength(app_elements);
-    jobjectArray merged = env->NewObjectArray(
-        own_count + app_count, env->FindClass("dalvik/system/DexPathList$Element"), nullptr);
-    for (jsize i = 0; i < own_count; i++) {
-        env->SetObjectArrayElement(merged, i, env->GetObjectArrayElement(own_elements, i));
+    // Ints are written to Parcel offsets that are multiples of four.
+    size_t at;
+    for (at = 0; at + 4 + kUuidBytes <= bytes.size() && !is_uuid_at(bytes, at); at += 4) {
     }
-    for (jsize i = 0; i < app_count; i++) {
-        env->SetObjectArrayElement(merged, own_count + i,
-                                   env->GetObjectArrayElement(app_elements, i));
+    if (at + 4 + kUuidBytes > bytes.size()) {
+        return false;
     }
+    put_uuid(bytes, at, id);
 
-    jclass list_class = env->GetObjectClass(app_list);
-    jfieldID dex_elements = env->GetFieldID(list_class, "dexElements", elements_signature);
-    env->SetObjectField(app_list, dex_elements, merged);
-
-    return !report_exception(env, "putting the dex in front");
+    auto array = env->NewByteArray(static_cast<jsize>(bytes.size()));
+    env->SetByteArrayRegion(array, 0, static_cast<jsize>(bytes.size()), bytes.data());
+    env->CallVoidMethod(reply, gFramework.unmarshall, array, 0, static_cast<jsize>(bytes.size()));
+    env->CallVoidMethod(reply, gFramework.setDataPosition, 0);
+    env->DeleteLocalRef(array);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return false;
+    }
+    return true;
 }
 
-void set_static_string(JNIEnv *env, jclass clazz, const char *name, const std::string &value) {
-    if (value.empty()) {
+jboolean binder_transact(JNIEnv *env, jobject proxy, jint code, jobject data, jobject reply,
+                         jint flags) {
+    jboolean delivered = gOriginalTransact(env, proxy, code, data, reply, flags);
+    if (!delivered || reply == nullptr || gInsideHook) {
+        return delivered;
+    }
+    // Outside the trace mode only the first method of an interface is looked at.
+    bool watched = code == kFirstMethod || (gIdentity.trace && code <= 4);
+    if (!watched) {
+        return delivered;
+    }
+
+    InsideHook inside;
+    std::string descriptor = descriptor_of(env, proxy);
+
+    // The trace mode logs what crosses the first few transaction codes of any
+    // interface. It is how the layout of a new service gets learned.
+    if (gIdentity.trace && code <= 4) {
+        std::vector<jbyte> bytes = reply_bytes(env, reply);
+        LOGI("%s: transact code %d on %s, %zu bytes of reply: %s", gIdentity.process.c_str(), code,
+             descriptor.c_str(), bytes.size(), hex_head(bytes, 96).c_str());
+    }
+    if (code != kFirstMethod) {
+        return delivered;
+    }
+
+    // Play Services that return the id in the reply, as the advertising id
+    // service does. The app set service of today answers through a callback
+    // instead; should one return it here, this covers it too.
+    const std::string *replacement = nullptr;
+    const char *what = nullptr;
+    if (descriptor == kAdvertisingDescriptor || descriptor == kAdvertisingDescriptorLegacy) {
+        replacement = &gIdentity.advertisingId;
+        what = "advertising id";
+    } else if (descriptor == kAppSetDescriptor) {
+        replacement = &gIdentity.appSetId;
+        what = "app set id";
+    }
+    if (replacement != nullptr && !replacement->empty() &&
+        rewrite_reply(env, reply, *replacement)) {
+        LOGI("%s: %s replaced in the reply", gIdentity.process.c_str(), what);
+    }
+    return delivered;
+}
+
+// ---------------------------------------------------------------------------------------------
+// App set id: a callback from Play Services
+// ---------------------------------------------------------------------------------------------
+
+using EnforceInterface = void (*)(JNIEnv *, jclass, jlong, jstring);
+using ReadString16 = jstring (*)(JNIEnv *, jclass, jlong);
+
+EnforceInterface gOriginalEnforceInterface = nullptr;
+ReadString16 gOriginalReadString16 = nullptr;
+
+// True, on a thread, between the moment the app set callback's interface is
+// checked and the moment its first string is read.
+thread_local bool gInAppSetCallback = false;
+
+void parcel_enforce_interface(JNIEnv *env, jclass clazz, jlong parcel, jstring interface) {
+    gOriginalEnforceInterface(env, clazz, parcel, interface);
+    if (gIdentity.appSetId.empty() || interface == nullptr || env->ExceptionCheck()) {
         return;
     }
-    jfieldID field = env->GetStaticFieldID(clazz, name, "Ljava/lang/String;");
-    env->SetStaticObjectField(clazz, field, env->NewStringUTF(value.c_str()));
+    if (utf16_equals(env, interface, kAppSetCallbackDescriptor)) {
+        gInAppSetCallback = true;
+        if (gIdentity.trace) {
+            LOGI("%s: app set callback arriving", gIdentity.process.c_str());
+        }
+    }
 }
 
-// Hands the values to the bridge class and logs which shadows took effect.
-void publish_values(JNIEnv *env, jobject app_loader) {
-    jclass loader_class = env->FindClass("java/lang/ClassLoader");
-    jmethodID load_class =
-        env->GetMethodID(loader_class, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
-    jstring bridge_name = env->NewStringUTF(kBridgeClass);
-    jclass bridge = (jclass)env->CallObjectMethod(app_loader, load_class, bridge_name);
-    if (report_exception(env, "loading the bridge class") || bridge == nullptr) {
-        return;
+bool is_uuid(JNIEnv *env, jstring value) {
+    if (value == nullptr || env->GetStringLength(value) != kUuidLength) {
+        return false;
     }
-
-    set_static_string(env, bridge, "advertisingId", gIdentity.advertisingId);
-    set_static_string(env, bridge, "appSetId", gIdentity.appSetId);
-
-    jmethodID verify = env->GetStaticMethodID(bridge, "verify", "()Ljava/lang/String;");
-    jstring report = (jstring)env->CallStaticObjectMethod(bridge, verify);
-    LOGI("%s: dex in front of the app, shadows %s", gIdentity.process.c_str(),
-         utf8_of(env, report).c_str());
+    const jchar *units = env->GetStringChars(value, nullptr);
+    if (units == nullptr) {
+        return false;
+    }
+    bool valid = true;
+    for (jsize i = 0; i < static_cast<jsize>(kUuidLength) && valid; i++) {
+        bool dash = i == 8 || i == 13 || i == 18 || i == 23;
+        valid =
+            dash ? units[i] == '-' : hex_digit(static_cast<char>(units[i])) >= 0 && units[i] < 0x80;
+    }
+    env->ReleaseStringChars(value, units);
+    return valid;
 }
 
-void run_in_app(JNIEnv *env) {
-    lift_hidden_api_restrictions(env);
+jstring parcel_read_string16(JNIEnv *env, jclass clazz, jlong parcel) {
+    jstring value = gOriginalReadString16(env, clazz, parcel);
+    if (!gInAppSetCallback) {
+        return value;
+    }
+    gInAppSetCallback = false;
 
-    jobject app_loader = wait_for_app_class_loader(env);
-    if (app_loader == nullptr) {
-        LOGE("%s: the app did not bind in time", gIdentity.process.c_str());
-        return;
+    if (gIdentity.trace) {
+        LOGI("%s: first string of the app set callback: %d characters%s", gIdentity.process.c_str(),
+             value == nullptr ? 0 : env->GetStringLength(value),
+             is_uuid(env, value) ? ", a UUID" : ", not a UUID");
     }
-    if (put_dex_in_front(env, app_loader)) {
-        publish_values(env, app_loader);
+    if (!is_uuid(env, value)) {
+        return value;
     }
-    env->DeleteGlobalRef(app_loader);
-}
 
-void *worker(void *) {
-    JNIEnv *env = nullptr;
-    if (gVm == nullptr || gVm->AttachCurrentThread(&env, nullptr) != JNI_OK || env == nullptr) {
-        LOGE("%s: could not attach the worker thread", gIdentity.process.c_str());
-        return nullptr;
-    }
-    run_in_app(env);
-    gVm->DetachCurrentThread();
-    return nullptr;
+    env->DeleteLocalRef(value);
+    LOGI("%s: app set id replaced as it was read", gIdentity.process.c_str());
+    return env->NewStringUTF(gIdentity.appSetId.c_str());
 }
 
 } // namespace
@@ -505,7 +606,6 @@ class SpoofNewDevModule : public ModuleBase {
     void onLoad(zygisk::Api *api, JNIEnv *env) override {
         api_ = api;
         env_ = env;
-        env->GetJavaVM(&gVm);
     }
 
     void preAppSpecialize(AppSpecializeArgs *args) override {
@@ -514,54 +614,107 @@ class SpoofNewDevModule : public ModuleBase {
         }
         std::string process = utf8_of(env_, args->nice_name);
         gIdentity = parse_target(process, target_config(api_, process));
-        if (!gIdentity.wantsDex() && gIdentity.widevineId.empty()) {
+        if (!gIdentity.wantsBinder() && gIdentity.widevineId.empty()) {
             return;
         }
 
-        if (gIdentity.wantsDex()) {
-            gDex = read_file_at(api_->getModuleDir(), kDexName);
-            if (gDex.empty()) {
-                LOGE("%s: %s is missing, advertising id and app set id are left alone",
-                     gIdentity.process.c_str(), kDexName);
-                gIdentity.advertisingId.clear();
-                gIdentity.appSetId.clear();
-            }
+        if (gIdentity.wantsBinder()) {
+            hook_binder();
         }
-
+        if (!gIdentity.appSetId.empty()) {
+            hook_parcel();
+        }
         if (!gIdentity.widevineId.empty()) {
-            JNINativeMethod method[] = {
-                {const_cast<char *>("getPropertyByteArray"),
-                 const_cast<char *>("(Ljava/lang/String;)[B"),
-                 reinterpret_cast<void *>(get_property_byte_array)},
-            };
-            api_->hookJniNativeMethods(env_, "android/media/MediaDrm", method, 1);
-            gOriginalGetPropertyByteArray = reinterpret_cast<GetPropertyByteArray>(method[0].fnPtr);
-            if (gOriginalGetPropertyByteArray == nullptr) {
-                LOGE("%s: MediaDrm.getPropertyByteArray was not found, widevine id is left alone",
-                     gIdentity.process.c_str());
-                gIdentity.widevineId.clear();
-            }
+            hook_media_drm();
         }
 
-        LOGI("%s: target process (advertising id %s, app set id %s, widevine id %s)",
+        LOGI("%s: target process (advertising id %s, app set id %s, widevine id %s%s)",
              gIdentity.process.c_str(), gIdentity.advertisingId.empty() ? "kept" : "spoofed",
              gIdentity.appSetId.empty() ? "kept" : "spoofed",
-             gIdentity.widevineId.empty() ? "kept" : "spoofed");
-    }
-
-    void postAppSpecialize(const AppSpecializeArgs *) override {
-        if (!gIdentity.wantsDex()) {
-            return;
-        }
-        pthread_t thread;
-        if (pthread_create(&thread, nullptr, worker, nullptr) != 0) {
-            LOGE("%s: could not start the worker thread", gIdentity.process.c_str());
-            return;
-        }
-        pthread_detach(thread);
+             gIdentity.widevineId.empty() ? "kept" : "spoofed",
+             gIdentity.trace ? ", trace on" : "");
     }
 
   private:
+    // The framework members a hook needs, resolved while there is no Java frame
+    // on the stack.
+    void resolve_framework() {
+        jclass parcel_class = env_->FindClass("android/os/Parcel");
+        gFramework.marshall = env_->GetMethodID(parcel_class, "marshall", "()[B");
+        gFramework.unmarshall = env_->GetMethodID(parcel_class, "unmarshall", "([BII)V");
+        gFramework.setDataPosition = env_->GetMethodID(parcel_class, "setDataPosition", "(I)V");
+        env_->DeleteLocalRef(parcel_class);
+
+        jclass proxy_class = env_->FindClass("android/os/BinderProxy");
+        gFramework.getInterfaceDescriptor =
+            env_->GetMethodID(proxy_class, "getInterfaceDescriptor", "()Ljava/lang/String;");
+        env_->DeleteLocalRef(proxy_class);
+    }
+
+    void hook_binder() {
+        resolve_framework();
+
+        // Android 14 and newer keep the native method behind a Java wrapper, under
+        // the name transactNative. Before that, transact itself was native.
+        JNINativeMethod methods[] = {
+            {const_cast<char *>("transactNative"),
+             const_cast<char *>("(ILandroid/os/Parcel;Landroid/os/Parcel;I)Z"),
+             reinterpret_cast<void *>(binder_transact)},
+            {const_cast<char *>("transact"),
+             const_cast<char *>("(ILandroid/os/Parcel;Landroid/os/Parcel;I)Z"),
+             reinterpret_cast<void *>(binder_transact)},
+        };
+        api_->hookJniNativeMethods(env_, "android/os/BinderProxy", methods, 2);
+        gOriginalTransact = reinterpret_cast<Transact>(methods[0].fnPtr);
+        if (gOriginalTransact == nullptr) {
+            gOriginalTransact = reinterpret_cast<Transact>(methods[1].fnPtr);
+        }
+        if (gOriginalTransact == nullptr) {
+            LOGE("%s: neither BinderProxy.transactNative nor BinderProxy.transact is native here, "
+                 "advertising id and app set id are left alone",
+                 gIdentity.process.c_str());
+            gIdentity.advertisingId.clear();
+            gIdentity.appSetId.clear();
+        }
+    }
+
+    void hook_parcel() {
+        // Since Android 14 the reading methods of Parcel are Java wrappers over
+        // private static natives that take the native pointer. Before that, the
+        // wrappers themselves were native: enforceInterface and readString16.
+        JNINativeMethod methods[] = {
+            {const_cast<char *>("nativeEnforceInterface"),
+             const_cast<char *>("(JLjava/lang/String;)V"),
+             reinterpret_cast<void *>(parcel_enforce_interface)},
+            {const_cast<char *>("nativeReadString16"), const_cast<char *>("(J)Ljava/lang/String;"),
+             reinterpret_cast<void *>(parcel_read_string16)},
+        };
+        api_->hookJniNativeMethods(env_, "android/os/Parcel", methods, 2);
+        gOriginalEnforceInterface = reinterpret_cast<EnforceInterface>(methods[0].fnPtr);
+        gOriginalReadString16 = reinterpret_cast<ReadString16>(methods[1].fnPtr);
+        if (gOriginalEnforceInterface == nullptr || gOriginalReadString16 == nullptr) {
+            LOGE("%s: Parcel.nativeEnforceInterface or Parcel.nativeReadString16 was not found, "
+                 "app set id is left alone",
+                 gIdentity.process.c_str());
+            gIdentity.appSetId.clear();
+        }
+    }
+
+    void hook_media_drm() {
+        JNINativeMethod method[] = {
+            {const_cast<char *>("getPropertyByteArray"),
+             const_cast<char *>("(Ljava/lang/String;)[B"),
+             reinterpret_cast<void *>(get_property_byte_array)},
+        };
+        api_->hookJniNativeMethods(env_, "android/media/MediaDrm", method, 1);
+        gOriginalGetPropertyByteArray = reinterpret_cast<GetPropertyByteArray>(method[0].fnPtr);
+        if (gOriginalGetPropertyByteArray == nullptr) {
+            LOGE("%s: MediaDrm.getPropertyByteArray was not found, widevine id is left alone",
+                 gIdentity.process.c_str());
+            gIdentity.widevineId.clear();
+        }
+    }
+
     zygisk::Api *api_ = nullptr;
     JNIEnv *env_ = nullptr;
 };

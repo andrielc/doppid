@@ -11,6 +11,7 @@
         --danger: #dc2626;
         --muted: color-mix(in srgb, currentColor 55%, transparent);
         --line: color-mix(in srgb, currentColor 14%, transparent);
+        --tint: color-mix(in srgb, currentColor 6%, transparent);
       }
 
       body {
@@ -126,29 +127,51 @@
         padding: 8px 12px;
         overflow-x: auto;
         font: 13px/1.5 ui-monospace, monospace;
-        background: color-mix(in srgb, currentColor 6%, transparent);
+        background: var(--tint);
         border-radius: 8px;
+        white-space: pre-wrap;
+        word-break: break-all;
+      }
+
+      details {
+        margin: 8px 0;
+      }
+
+      summary {
+        word-break: break-all;
+      }
+
+      #notice {
+        margin: 12px 0 0;
+        padding: 10px 12px;
+        border-radius: 8px;
+        background: var(--tint);
+        white-space: pre-wrap;
+        word-break: break-word;
       }
 
       #notice:empty {
         display: none;
-      }
-
-      #notice {
-        padding: 10px 12px;
-        border-radius: 8px;
-        background: color-mix(in srgb, var(--accent) 14%, transparent);
       }
     </style>
   </head>
   <body>
     <h1>SpoofNewDev</h1>
     <p class="muted">
-      Gives a chosen app a different device identity. The android id is applied at boot; the
-      advertising id, the app set id and the Widevine device id apply the next time the app starts.
+      Gives a chosen app a different device identity. The ids stay the same until renewed.
     </p>
 
     <div id="notice"></div>
+
+    <h2>Device</h2>
+    <p class="muted">
+      The whole phone shares these three ids, as on a real one. Every target reads them; renewing
+      them changes what all of them see at the next start.
+    </p>
+    <pre id="device"></pre>
+    <div class="row">
+      <button id="renew">Renew device ids</button>
+    </div>
 
     <h2>Apps</h2>
     <div class="row">
@@ -158,9 +181,12 @@
     <ul id="apps"></ul>
     <div class="row">
       <button id="enable" class="primary" disabled>Spoof selected</button>
-      <button id="roll" disabled>New ids for selected</button>
+      <button id="renew-android" disabled>New android id for selected</button>
       <button id="disable" class="danger" disabled>Stop spoofing selected</button>
     </div>
+    <p class="muted">
+      Each app has its own android id. It is written at once and takes effect after a reboot.
+    </p>
 
     <h2>Targets</h2>
     <div id="targets" class="muted">None.</div>
@@ -170,7 +196,6 @@
       // an options object and the name of a callback that receives the result. The tool
       // goes through `sh`: the installer does not keep the executable bit of the zip.
       const CLI = "sh /data/adb/modules/spoofnewdev/cli";
-      const IDS = ["android_id", "advertising_id", "app_set_id", "widevine_id"];
 
       let callbacks = 0;
       let targets = [];
@@ -201,17 +226,18 @@
 
       function updateButtons() {
         const count = selected().length;
-        for (const id of ["enable", "roll", "disable"]) {
+        for (const id of ["enable", "renew-android", "disable"]) {
           document.getElementById(id).disabled = count === 0;
         }
       }
 
-      function notice(text, isError = false) {
-        const element = document.getElementById("notice");
-        element.textContent = text;
-        element.style.background = isError
-          ? "color-mix(in srgb, var(--danger) 14%, transparent)"
-          : "";
+      function notice(text) {
+        document.getElementById("notice").textContent = text;
+      }
+
+      async function loadDevice() {
+        const ids = await run(`${CLI} show`);
+        document.getElementById("device").textContent = ids.trimEnd();
       }
 
       async function loadApps() {
@@ -271,12 +297,12 @@
           container.textContent = "None.";
           return;
         }
-        for (const [pkg, values] of targets) {
+        for (const [pkg, ids] of targets) {
           const block = document.createElement("details");
           const summary = document.createElement("summary");
           summary.textContent = pkg;
           const pre = document.createElement("pre");
-          pre.textContent = values.trimEnd();
+          pre.textContent = ids.trimEnd();
           block.append(summary, pre);
           container.append(block);
         }
@@ -284,27 +310,38 @@
 
       async function refresh() {
         try {
+          await loadDevice();
           await loadApps();
           await loadTargets();
         } catch (error) {
-          notice(`Could not run the module's tool: ${error.message}`, true);
+          notice(`Could not run the module's tool: ${error.message}`);
         }
       }
 
-      async function act(command, packages, done) {
+      async function act(command, packages) {
         const output = [];
         for (const pkg of packages) {
           output.push(await run(`${CLI} ${command} ${quote(pkg)}`));
         }
         await refresh();
-        notice(done(output.join("\n")));
+        notice(output.join("\n"));
       }
 
-      document.getElementById("enable").onclick = () =>
-        act("enable", selected(), (out) => `Spoofing. Reboot to apply the android ids.\n${out}`);
-      document.getElementById("disable").onclick = () =>
-        act("disable", selected(), (out) => `Stopped. Reboot to restore the android ids.\n${out}`);
-      document.getElementById("roll").onclick = () => act("roll", selected(), (out) => `New ids.\n${out}`);
+      document.getElementById("enable").onclick = () => act("enable", selected());
+      document.getElementById("disable").onclick = () => act("disable", selected());
+      document.getElementById("renew-android").onclick = () => act("renew", selected());
+      document.getElementById("renew").onclick = async () => {
+        if (!window.confirm("Give the whole phone a new set of device ids?")) {
+          return;
+        }
+        try {
+          const output = await run(`${CLI} renew`);
+          await refresh();
+          notice(output);
+        } catch (error) {
+          notice(`Could not run the module's tool: ${error.message}`);
+        }
+      };
       document.getElementById("reload").onclick = refresh;
       document.getElementById("filter").oninput = loadApps;
 

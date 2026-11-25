@@ -51,13 +51,11 @@ Linux) HOST=linux-x86_64 ;;
 esac
 TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/$HOST/bin"
 
-# The lowest Android version the module and the test app run on. The shadow
-# classes need API 26 for the in-memory dex loader.
+# The lowest Android version the module and the test app run on.
 MIN_API=26
 VERSION=$(sed -n 's/^version=//p' "$ROOT/module/module.prop")
 
-SOURCES=$(find "$ROOT/java/src" "$ROOT/java/stubs" "$ROOT/native" "$ROOT/testapp/src" \
-  \( -name '*.java' -o -name '*.cpp' \) | grep -v zygisk.hpp)
+SOURCES=$(find "$ROOT/native" "$ROOT/testapp/src" \( -name '*.java' -o -name '*.cpp' \) | grep -v zygisk.hpp)
 
 if [ "${1:-}" = "--check" ]; then
   if command -v clang-format >/dev/null; then
@@ -74,42 +72,22 @@ echo "platform:     android-$PLATFORM_LEVEL"
 echo "ndk:          $ANDROID_NDK_HOME"
 
 rm -rf "$OUT"
-mkdir -p "$OUT/module/zygisk" "$OUT/module/webroot" \
-  "$OUT/work/classes" "$OUT/work/dex" "$OUT/work/test-classes" "$OUT/work/test-dex"
+mkdir -p "$OUT/module/zygisk" "$OUT/module/webroot" "$OUT/work/test-classes" "$OUT/work/test-dex"
 
 # ---------------------------------------------------------------------------------------------
-# The injected dex: the bridge, the completed future and the three shadows. The
-# compile-time twins (java/stubs and the nested Info class) are left out, so the
-# app keeps its own.
+# The module
 # ---------------------------------------------------------------------------------------------
 
-"$JAVA_HOME/bin/javac" --release 8 -Xlint:-options -classpath "$ANDROID_JAR" -d "$OUT/work/classes" \
-  $(find "$ROOT/java/src" "$ROOT/java/stubs" -name '*.java')
-
-"$BUILD_TOOLS/d8" --release --min-api "$MIN_API" --lib "$ANDROID_JAR" --output "$OUT/work/dex" \
-  "$OUT"/work/classes/io/spoofnewdev/*.class \
-  "$OUT/work/classes/com/google/android/gms/ads/identifier/AdvertisingIdClient.class" \
-  "$OUT/work/classes/com/google/android/gms/appset/AppSet.class" \
-  "$OUT/work/classes/androidx/ads/identifier/AdvertisingIdClient.class"
-
-# ---------------------------------------------------------------------------------------------
-# The Zygisk part. The module only exports its entry point: the C++ runtime it
-# links statically stays out of the symbol table of every app it is loaded into.
-# ---------------------------------------------------------------------------------------------
-
+# The module only exports its entry points: the C++ runtime it links statically
+# stays out of the symbol table of every app it is loaded into.
 "$TOOLCHAIN/aarch64-linux-android$MIN_API-clang++" \
   -std=c++17 -O2 -fPIC -shared -static-libstdc++ -fvisibility=hidden \
   -Wall -Wextra -Werror -Wl,--exclude-libs,ALL -I "$ROOT/native" \
   "$ROOT/native/module.cpp" -llog -o "$OUT/module/zygisk/arm64-v8a.so"
 "$TOOLCHAIN/llvm-strip" "$OUT/module/zygisk/arm64-v8a.so"
 
-# ---------------------------------------------------------------------------------------------
-# The module
-# ---------------------------------------------------------------------------------------------
-
 cp "$ROOT/module/module.prop" "$ROOT/module/cli" "$ROOT/module/ssaid.sh" "$OUT/module/"
 cp "$ROOT/module/webroot/index.html" "$OUT/module/webroot/"
-cp "$OUT/work/dex/classes.dex" "$OUT/module/classes.dex"
 chmod 755 "$OUT/module/cli"
 
 (cd "$OUT/module" && zip -q -r -X "../spoofnewdev-v$VERSION.zip" .)
@@ -118,7 +96,7 @@ chmod 755 "$OUT/module/cli"
 # The test app
 # ---------------------------------------------------------------------------------------------
 
-"$JAVA_HOME/bin/javac" --release 8 -Xlint:-options -classpath "$ANDROID_JAR" \
+"$JAVA_HOME/bin/javac" --release 8 -Xlint:-options -Xlint:-deprecation -classpath "$ANDROID_JAR" \
   -d "$OUT/work/test-classes" $(find "$ROOT/testapp/src" -name '*.java')
 
 "$BUILD_TOOLS/d8" --release --min-api "$MIN_API" --lib "$ANDROID_JAR" \
@@ -130,15 +108,19 @@ chmod 755 "$OUT/module/cli"
 (cd "$OUT/work/test-dex" && zip -q -X "../test-unsigned.apk" classes.dex)
 "$BUILD_TOOLS/zipalign" -f -p 4 "$OUT/work/test-unsigned.apk" "$OUT/work/test-aligned.apk"
 
-if [ ! -f "$OUT/snd-test.keystore" ]; then
-  "$JAVA_HOME/bin/keytool" -genkeypair -keystore "$OUT/snd-test.keystore" \
+# The key signs every build of the test app, so that one build can be installed
+# over the previous one. It is kept out of out/, which every build empties.
+KEYSTORE="$ROOT/.build/snd-test.keystore"
+if [ ! -f "$KEYSTORE" ]; then
+  mkdir -p "$(dirname "$KEYSTORE")"
+  "$JAVA_HOME/bin/keytool" -genkeypair -keystore "$KEYSTORE" \
     -storepass android -keypass android -alias androiddebugkey \
     -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US" >/dev/null
 fi
-"$BUILD_TOOLS/apksigner" sign --ks "$OUT/snd-test.keystore" --ks-pass pass:android \
+"$BUILD_TOOLS/apksigner" sign --ks "$KEYSTORE" --ks-pass pass:android \
   --key-pass pass:android --ks-key-alias androiddebugkey \
   --out "$OUT/snd-test.apk" "$OUT/work/test-aligned.apk"
 
 rm -rf "$OUT/work"
 echo "built:"
-ls -la "$OUT"/spoofnewdev-v*.zip "$OUT/snd-test.apk" "$OUT/module/zygisk/arm64-v8a.so" "$OUT/module/classes.dex"
+ls -la "$OUT"/spoofnewdev-v*.zip "$OUT/snd-test.apk" "$OUT/module/zygisk/arm64-v8a.so"

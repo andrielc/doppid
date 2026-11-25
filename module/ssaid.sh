@@ -50,8 +50,8 @@ snd_write() {
 # snd_app_id <user> <package>: the numeric app id of an installed package, which is
 # its uid without the user part, or nothing when it is not installed for that user.
 snd_app_id() {
-  _uid=$(stat -c %u "/data/user/$1/$2" 2>/dev/null) || return 1
-  echo $((_uid % 100000))
+  _ai_uid=$(stat -c %u "/data/user/$1/$2" 2>/dev/null) || return 1
+  echo $((_ai_uid % 100000))
 }
 
 # snd_entry_offsets <file> <app id>: finds the SSAID entry of an app and leaves the
@@ -64,31 +64,31 @@ snd_app_id() {
 # string. The app id is the value of the first attribute, "name"; then come the
 # value, the package name and the default value.
 snd_entry_offsets() {
-  _file=$1
-  _app_id=$2
-  _id_length=${#_app_id}
+  _eo_file=$1
+  _eo_app_id=$2
+  _eo_id_length=${#_eo_app_id}
 
-  for _start in $(grep -a -b -o -F -- "$_app_id" "$_file" | cut -d: -f1); do
-    [ "$(snd_bytes "$_file" $((_start - 5)) 1)" = "2f" ] || continue
-    [ "$(snd_bytes "$_file" $((_start - 4)) 1)" = "00" ] || continue
-    [ "$(snd_bytes "$_file" $((_start - 2)) 1)" = "00" ] || continue
-    [ "$(snd_bytes "$_file" $((_start - 1)) 1)" = "$(printf '%02x' "$_id_length")" ] || continue
+  for _eo_start in $(grep -a -b -o -F -- "$_eo_app_id" "$_eo_file" | cut -d: -f1); do
+    [ "$(snd_bytes "$_eo_file" $((_eo_start - 5)) 1)" = "2f" ] || continue
+    [ "$(snd_bytes "$_eo_file" $((_eo_start - 4)) 1)" = "00" ] || continue
+    [ "$(snd_bytes "$_eo_file" $((_eo_start - 2)) 1)" = "00" ] || continue
+    [ "$(snd_bytes "$_eo_file" $((_eo_start - 1)) 1)" = "$(printf '%02x' "$_eo_id_length")" ] || continue
 
-    _value=$((_start + _id_length))
-    [ "$(snd_bytes "$_file" "$_value" 1)" = "2f" ] || continue
-    [ "$(snd_bytes "$_file" $((_value + 3)) 2)" = "0010" ] || continue
-    SND_VALUE_OFFSET=$((_value + 5))
-    snd_is_hex16 "$(snd_text "$_file" $SND_VALUE_OFFSET 16)" || continue
+    _eo_value=$((_eo_start + _eo_id_length))
+    [ "$(snd_bytes "$_eo_file" "$_eo_value" 1)" = "2f" ] || continue
+    [ "$(snd_bytes "$_eo_file" $((_eo_value + 3)) 2)" = "0010" ] || continue
+    SND_VALUE_OFFSET=$((_eo_value + 5))
+    snd_is_hex16 "$(snd_text "$_eo_file" $SND_VALUE_OFFSET 16)" || continue
 
-    _package=$((SND_VALUE_OFFSET + 16))
-    [ "$(snd_bytes "$_file" "$_package" 2)" = "2f00" ] || continue
-    [ "$(snd_bytes "$_file" $((_package + 3)) 1)" = "00" ] || continue
-    _package_length=$((0x$(snd_bytes "$_file" $((_package + 4)) 1)))
+    _eo_package=$((SND_VALUE_OFFSET + 16))
+    [ "$(snd_bytes "$_eo_file" "$_eo_package" 2)" = "2f00" ] || continue
+    [ "$(snd_bytes "$_eo_file" $((_eo_package + 3)) 1)" = "00" ] || continue
+    _eo_package_length=$((0x$(snd_bytes "$_eo_file" $((_eo_package + 4)) 1)))
 
-    _default=$((_package + 5 + _package_length))
-    [ "$(snd_bytes "$_file" "$_default" 1)" = "2f" ] || continue
-    [ "$(snd_bytes "$_file" $((_default + 3)) 2)" = "0010" ] || continue
-    SND_DEFAULT_OFFSET=$((_default + 5))
+    _eo_default=$((_eo_package + 5 + _eo_package_length))
+    [ "$(snd_bytes "$_eo_file" "$_eo_default" 1)" = "2f" ] || continue
+    [ "$(snd_bytes "$_eo_file" $((_eo_default + 3)) 2)" = "0010" ] || continue
+    SND_DEFAULT_OFFSET=$((_eo_default + 5))
     return 0
   done
   return 1
@@ -116,9 +116,9 @@ snd_record_drop() {
 
 # snd_ssaid_disk_value <user> <app id>: the android id an app has on disk, or "none".
 snd_ssaid_disk_value() {
-  _file="$SSAID_USERS_DIR/$1/settings_ssaid.xml"
-  if [ -f "$_file" ] && snd_entry_offsets "$_file" "$2"; then
-    snd_text "$_file" $SND_VALUE_OFFSET 16
+  _dv_file="$SSAID_USERS_DIR/$1/settings_ssaid.xml"
+  if [ -f "$_dv_file" ] && snd_entry_offsets "$_dv_file" "$2"; then
+    snd_text "$_dv_file" $SND_VALUE_OFFSET 16
   else
     echo none
   fi
@@ -127,24 +127,24 @@ snd_ssaid_disk_value() {
 # snd_ssaid_swap <user> <app id> <value>: writes the value into the entry of an app,
 # both copies of it. Returns 1 when the app has no entry.
 snd_ssaid_swap() {
-  _file="$SSAID_USERS_DIR/$1/settings_ssaid.xml"
-  [ -f "$_file" ] || return 1
-  snd_entry_offsets "$_file" "$2" || return 1
-  snd_write "$_file" $SND_VALUE_OFFSET "$3"
-  snd_write "$_file" $SND_DEFAULT_OFFSET "$3"
-  [ "$(snd_text "$_file" $SND_VALUE_OFFSET 16)" = "$3" ]
+  _sw_file="$SSAID_USERS_DIR/$1/settings_ssaid.xml"
+  [ -f "$_sw_file" ] || return 1
+  snd_entry_offsets "$_sw_file" "$2" || return 1
+  snd_write "$_sw_file" $SND_VALUE_OFFSET "$3"
+  snd_write "$_sw_file" $SND_DEFAULT_OFFSET "$3"
+  [ "$(snd_text "$_sw_file" $SND_VALUE_OFFSET 16)" = "$3" ]
 }
 
 # snd_users_of <package>: the users a package is installed for.
 snd_users_of() {
-  for _user_dir in "$SSAID_USERS_DIR"/*/; do
-    _user=${_user_dir%/}
-    _user=${_user##*/}
-    case $_user in
+  for _uo_user_dir in "$SSAID_USERS_DIR"/*/; do
+    _uo_user=${_uo_user_dir%/}
+    _uo_user=${_uo_user##*/}
+    case $_uo_user in
       '' | *[!0-9]*) continue ;;
     esac
-    if [ -f "$_user_dir/settings_ssaid.xml" ] && snd_app_id "$_user" "$1" >/dev/null 2>&1; then
-      echo "$_user"
+    if [ -f "$_uo_user_dir/settings_ssaid.xml" ] && snd_app_id "$_uo_user" "$1" >/dev/null 2>&1; then
+      echo "$_uo_user"
     fi
   done
 }
@@ -153,38 +153,38 @@ snd_users_of() {
 # on every user it is installed for, recording the value being replaced the first
 # time. Prints one line per user.
 snd_ssaid_apply() {
-  _package=$1
-  _value=$2
+  _ap_package=$1
+  _ap_value=$2
 
-  for _user in $(snd_users_of "$_package"); do
-    _app_id=$(snd_app_id "$_user" "$_package")
-    _current=$(snd_ssaid_disk_value "$_user" "$_app_id")
-    if [ "$_current" = none ]; then
-      echo "android_id (user $_user): no entry yet. One appears the first time the app reads its android id; run 'cli apply $_package' afterwards"
+  for _ap_user in $(snd_users_of "$_ap_package"); do
+    _ap_app_id=$(snd_app_id "$_ap_user" "$_ap_package")
+    _ap_current=$(snd_ssaid_disk_value "$_ap_user" "$_ap_app_id")
+    if [ "$_ap_current" = none ]; then
+      echo "android_id (user $_ap_user): no entry yet. One appears the first time the app reads its android id; run 'cli apply $_ap_package' afterwards"
       continue
     fi
-    if [ "$_current" != "$_value" ]; then
-      [ -n "$(snd_record_get "$_user" "$_app_id")" ] ||
-        snd_record_put "$_user" "$_app_id" "$_package" "$_current"
-      snd_ssaid_swap "$_user" "$_app_id" "$_value" || _current=none
+    if [ "$_ap_current" != "$_ap_value" ]; then
+      [ -n "$(snd_record_get "$_ap_user" "$_ap_app_id")" ] ||
+        snd_record_put "$_ap_user" "$_ap_app_id" "$_ap_package" "$_ap_current"
+      snd_ssaid_swap "$_ap_user" "$_ap_app_id" "$_ap_value" || _ap_current=none
     fi
-    echo "android_id (user $_user): $_current -> $_value"
+    echo "android_id (user $_ap_user): $_ap_current -> $_ap_value"
   done
 }
 
 # snd_ssaid_restore <package>: puts back the original values of the package and
 # drops its records. Prints one line per user.
 snd_ssaid_restore() {
-  _wanted=$1
+  _rs_wanted=$1
   [ -f "$SND_DIR/ssaid_orig" ] || return 0
 
-  while read -r _user _app_id _package _original; do
-    [ "$_package" = "$_wanted" ] || continue
-    if snd_ssaid_swap "$_user" "$_app_id" "$_original"; then
-      echo "android_id (user $_user): restored $_original"
+  while read -r _rs_user _rs_app_id _rs_package _rs_original; do
+    [ "$_rs_package" = "$_rs_wanted" ] || continue
+    if snd_ssaid_swap "$_rs_user" "$_rs_app_id" "$_rs_original"; then
+      echo "android_id (user $_rs_user): restored $_rs_original"
     else
-      echo "android_id (user $_user): entry not found, nothing to restore"
+      echo "android_id (user $_rs_user): entry not found, nothing to restore"
     fi
-    snd_record_drop "$_user" "$_app_id"
+    snd_record_drop "$_rs_user" "$_rs_app_id"
   done < "$SND_DIR/ssaid_orig"
 }

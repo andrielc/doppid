@@ -5,8 +5,16 @@
     <application
         android:allowBackup="false"
         android:label="SpoofNewDev test">
-        <receiver
-            android:name=".Probe"
-            android:exported="true" />
+
+        <activity
+            android:exported="true"
+            android:name=".ProbeActivity"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <!-- In another process, so that the probe talks to it through a real Binder proxy. -->
+        <service
+            android:name=".MimicService"
+            android:exported="false"
+            android:process=":mimic" />
     </application>
 </manifest>

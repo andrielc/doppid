@@ -6,3 +6,4 @@ out/
 *.so
 *.keystore
 .DS_Store
+.build/

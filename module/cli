@@ -2,16 +2,22 @@
 # SpoofNewDev command line tool. Run it as root.
 #
 #   cli list                        user apps; * marks a target
-#   cli enable <package>           makes an app a target, with a new set of ids
+#   cli enable <package>           makes an app a target, with a new android id
 #   cli disable <package>          makes the app see its real ids again
-#   cli roll <package> [id ...]    new values for every id, or for the ones listed
-#   cli set <package> <id>=<value> fixes the value of one id
-#   cli show <package>             the ids of a target
+#   cli renew                      new device ids, read by every target at its next start
+#   cli renew <package>            new android id for the app
+#   cli set <id>=<value>           fixes a device id: advertising_id, app_set_id, widevine_id
+#   cli set <package> <id>=<value> fixes the android id of an app
+#   cli show                       the device ids
+#   cli show <package>             the android id of an app
 #   cli apply [package]            writes the android id again, for one app or all
-#   cli status                     module, targets and what is on disk
+#   cli trace <package> on|off     logs the Binder traffic of an app, to learn a new layout
+#   cli status                     module, device ids, targets and what is on disk
 #   cli log                        the last lines of the module's logcat
 #
-# The ids are android_id, advertising_id, app_set_id and widevine_id.
+# The phone gets one set of device ids, the same for every target, as on a real
+# one. They stay as they are until `renew`. Each app has its own android id,
+# which is also how Android does it.
 #
 # The android id is written into the system's settings right away and takes effect
 # after a reboot. The other three take effect the next time the app starts.
@@ -19,12 +25,13 @@
 MODULE_DIR=${0%/*}
 SND_DIR=/data/adb/spoofnewdev
 
-IDS="android_id advertising_id app_set_id widevine_id"
+DEVICE_FILE=$SND_DIR/device
+DEVICE_IDS="advertising_id app_set_id widevine_id"
 
 . "$MODULE_DIR/ssaid.sh"
 
 usage() {
-  sed -n '3,11p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '4,16p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 die() {
@@ -83,14 +90,53 @@ check_value() {
       [ ${#2} -eq 64 ] && is_hex "$2" || die "widevine_id must be 64 lowercase hex characters"
       ;;
     *)
-      die "unknown id '$1'; choose from: $IDS"
+      die "unknown id '$1'"
       ;;
   esac
 }
 
 # ---------------------------------------------------------------------------------------------
-# Targets
+# Files with "key=value" lines
 # ---------------------------------------------------------------------------------------------
+
+# file_set <file> <key> <value>: writes one line of a file, replacing the key's line.
+file_set() {
+  [ -f "$1" ] && grep -v "^$2=" "$1" > "$1.tmp"
+  echo "$2=$3" >> "$1.tmp"
+  mv "$1.tmp" "$1"
+  chmod 644 "$1"
+}
+
+# file_get <file> <key>: the value of a key, or nothing.
+file_get() {
+  sed -n "s/^$2=//p" "$1" 2>/dev/null | head -n 1
+}
+
+# file_drop <file> <key>: removes the lines of a key.
+file_drop() {
+  [ -f "$1" ] || return 0
+  grep -v "^$2=" "$1" > "$1.tmp"
+  mv "$1.tmp" "$1"
+}
+
+# ---------------------------------------------------------------------------------------------
+# The device and its targets
+# ---------------------------------------------------------------------------------------------
+
+# device_ensure: creates the device ids the first time an app becomes a target.
+device_ensure() {
+  [ -f "$DEVICE_FILE" ] && return 0
+  : > "$DEVICE_FILE.tmp"
+  for id in $DEVICE_IDS; do
+    echo "$id=$(generate "$id")" >> "$DEVICE_FILE.tmp"
+  done
+  mv "$DEVICE_FILE.tmp" "$DEVICE_FILE"
+  chmod 644 "$DEVICE_FILE"
+}
+
+require_device() {
+  [ -f "$DEVICE_FILE" ] || die "no device ids yet: enable an app first"
+}
 
 # check_package <package>: fails on anything that is not a package name.
 check_package() {
@@ -108,26 +154,23 @@ require_target() {
   is_target "$1" || die "$1 is not a target"
 }
 
-# set_value <package> <id> <value>: writes one line of the target file.
-set_value() {
-  file="$SND_DIR/targets/$1"
-  [ -f "$file" ] && grep -v "^$2=" "$file" > "$file.tmp"
-  echo "$2=$3" >> "$file.tmp"
-  mv "$file.tmp" "$file"
-  chmod 644 "$file"
-}
-
-# get_value <package> <id>: the configured value, or nothing.
-get_value() {
-  sed -n "s/^$2=//p" "$SND_DIR/targets/$1" 2>/dev/null | head -n 1
-}
-
 # apply_android_id <package>: writes the configured android id into the settings
 # file. Prints what was done, or nothing when the package has none or is not installed.
 apply_android_id() {
-  value=$(get_value "$1" android_id)
+  value=$(file_get "$SND_DIR/targets/$1" android_id)
   [ -n "$value" ] || return 0
   snd_ssaid_apply "$1" "$value"
+}
+
+# forget_device_ids_in_targets: the first versions kept the device ids inside each
+# target's file. They live in their own file now; the old lines are dropped.
+forget_device_ids_in_targets() {
+  for target in "$SND_DIR"/targets/*; do
+    [ -f "$target" ] || continue
+    for id in $DEVICE_IDS; do
+      file_drop "$target" "$id"
+    done
+  done
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -152,17 +195,16 @@ cmd_enable() {
     cmd_show "$package"
     return
   fi
+  device_ensure
   mkdir -p "$SND_DIR/targets"
   chmod 755 "$SND_DIR" "$SND_DIR/targets"
   : > "$SND_DIR/targets/$package"
-  for id in $IDS; do
-    set_value "$package" "$id" "$(generate "$id")"
-  done
+  file_set "$SND_DIR/targets/$package" android_id "$(generate android_id)"
 
   echo "$package is now a target:"
   cmd_show "$package"
   apply_android_id "$package"
-  echo "reboot to apply the android id; the other ids apply the next time the app starts"
+  echo "reboot to apply the android id; the device ids apply the next time the app starts"
 }
 
 cmd_disable() {
@@ -175,51 +217,77 @@ cmd_disable() {
   echo "$package is no longer a target. Reboot to restore its android id."
 }
 
-cmd_roll() {
+cmd_renew() {
+  if [ $# -eq 0 ]; then
+    require_device
+    for id in $DEVICE_IDS; do
+      value=$(generate "$id")
+      file_set "$DEVICE_FILE" "$id" "$value"
+      echo "$id=$value"
+    done
+    echo "every target reads the new ids the next time it starts"
+    return
+  fi
+
   check_package "$@"
   package=$1
   require_target "$package"
-  shift
-  [ $# -gt 0 ] || set -- $IDS
-
-  rolled_android_id=no
-  for id in "$@"; do
-    value=$(generate "$id") || die "unknown id '$id'; choose from: $IDS"
-    set_value "$package" "$id" "$value"
-    echo "$id=$value"
-    [ "$id" = android_id ] && rolled_android_id=yes
-  done
-  if [ "$rolled_android_id" = yes ]; then
-    apply_android_id "$package"
-    echo "reboot to apply the android id"
-  fi
+  value=$(generate android_id)
+  file_set "$SND_DIR/targets/$package" android_id "$value"
+  echo "android_id=$value"
+  apply_android_id "$package"
+  echo "reboot to apply the android id"
 }
 
 cmd_set() {
-  check_package "$@"
-  package=$1
-  require_target "$package"
-  [ $# -eq 2 ] || die "usage: cli set <package> <id>=<value>"
+  [ $# -eq 2 ] || die "usage: cli set <id>=<value>, or cli set <package> <id>=<value>"
 
-  id=${2%%=*}
-  value=${2#*=}
-  [ "$id" != "$2" ] || die "usage: cli set <package> <id>=<value>"
-  check_value "$id" "$value"
-  set_value "$package" "$id" "$value"
-  echo "$id=$value"
-  if [ "$id" = android_id ]; then
-    apply_android_id "$package"
-    echo "reboot to apply the android id"
-  fi
+  case $1 in
+    *=*)
+      # A device id: cli set advertising_id=...
+      id=${1%%=*}
+      value=${1#*=}
+      [ "$id" != "$1" ] || die "usage: cli set <id>=<value>, or cli set <package> <id>=<value>"
+      case $id in
+        advertising_id | app_set_id | widevine_id) ;;
+        *) die "'$id' is not a device id; choose from: $DEVICE_IDS. To set an app's android id: cli set <package> android_id=..." ;;
+      esac
+      require_device
+      check_value "$id" "$value"
+      file_set "$DEVICE_FILE" "$id" "$value"
+      echo "$id=$value"
+      echo "every target reads the new value the next time it starts"
+      ;;
+    *)
+      # An app's android id: cli set <package> android_id=...
+      package=$1
+      require_target "$package"
+      id=${2%%=*}
+      value=${2#*=}
+      [ "$id" != "$2" ] || die "usage: cli set <package> <id>=<value>"
+      [ "$id" = android_id ] || die "an app only has android_id of its own; the other ids belong to the device"
+      check_value "$id" "$value"
+      file_set "$SND_DIR/targets/$package" "$id" "$value"
+      echo "$id=$value"
+      apply_android_id "$package"
+      echo "reboot to apply the android id"
+      ;;
+  esac
 }
 
 cmd_show() {
+  if [ $# -eq 0 ]; then
+    if [ -f "$DEVICE_FILE" ]; then
+      cat "$DEVICE_FILE"
+    else
+      echo "no device ids yet: enable an app first"
+    fi
+    return
+  fi
   check_package "$@"
   package=$1
   require_target "$package"
-  for id in $IDS; do
-    echo "$id=$(get_value "$package" "$id")"
-  done
+  file_get "$SND_DIR/targets/$package" android_id | sed 's/^/android_id=/'
 }
 
 cmd_apply() {
@@ -247,16 +315,33 @@ cmd_status() {
   else
     echo "zygisk: not found (the advertising id, app set id and widevine id need it)"
   fi
+  echo "device:"
+  cmd_show | sed 's/^/  /'
   for target in "$SND_DIR"/targets/*; do
     [ -f "$target" ] || continue
     package=${target##*/}
     echo "target: $package"
-    cmd_show "$package"
+    cmd_show "$package" | sed 's/^/  /'
     for user in $(snd_users_of "$package"); do
       app_id=$(snd_app_id "$user" "$package")
-      echo "android_id on disk (user $user, app id $app_id): $(snd_ssaid_disk_value "$user" "$app_id")"
+      echo "  android_id on disk (user $user, app id $app_id): $(snd_ssaid_disk_value "$user" "$app_id")"
     done
   done
+}
+
+# trace <package> on|off: with the trace on, the module logs the first transaction
+# codes of every Binder interface the app talks to, and the replies of a few bytes.
+# It is how the layout of a service is learned; it is verbose, so it stays off.
+cmd_trace() {
+  check_package "$@"
+  package=$1
+  require_target "$package"
+  case ${2:-} in
+    on) file_set "$SND_DIR/targets/$package" trace 1 ;;
+    off) file_drop "$SND_DIR/targets/$package" trace ;;
+    *) die "usage: cli trace <package> on|off" ;;
+  esac
+  echo "trace $2 for $package. It takes effect when the app starts; read it with 'cli log'."
 }
 
 cmd_log() {
@@ -270,6 +355,7 @@ cmd_log() {
 [ "$(id -u)" -eq 0 ] || die "run as root"
 mkdir -p "$SND_DIR"
 chmod 755 "$SND_DIR"
+[ -d "$SND_DIR/targets" ] && forget_device_ids_in_targets
 
 [ $# -ge 1 ] || {
   usage
@@ -284,10 +370,11 @@ case $command in
   list) cmd_list "$@" ;;
   enable) cmd_enable "$@" ;;
   disable) cmd_disable "$@" ;;
-  roll) cmd_roll "$@" ;;
+  renew | roll) cmd_renew "$@" ;;
   set) cmd_set "$@" ;;
   show) cmd_show "$@" ;;
   apply) cmd_apply "$@" ;;
+  trace) cmd_trace "$@" ;;
   status) cmd_status "$@" ;;
   log) cmd_log "$@" ;;
   -h | --help | help) usage ;;
