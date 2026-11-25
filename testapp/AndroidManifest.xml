@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="io.spoofnewdev.test">
+
+    <application
+        android:allowBackup="false"
+        android:label="SpoofNewDev test">
+        <receiver
+            android:name=".Probe"
+            android:exported="true" />
+    </application>
+</manifest>

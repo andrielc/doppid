@@ -1,0 +1,298 @@
+#!/system/bin/sh
+# SpoofNewDev command line tool. Run it as root.
+#
+#   cli list                        user apps; * marks a target
+#   cli enable <package>           makes an app a target, with a new set of ids
+#   cli disable <package>          makes the app see its real ids again
+#   cli roll <package> [id ...]    new values for every id, or for the ones listed
+#   cli set <package> <id>=<value> fixes the value of one id
+#   cli show <package>             the ids of a target
+#   cli apply [package]            writes the android id again, for one app or all
+#   cli status                     module, targets and what is on disk
+#   cli log                        the last lines of the module's logcat
+#
+# The ids are android_id, advertising_id, app_set_id and widevine_id.
+#
+# The android id is written into the system's settings right away and takes effect
+# after a reboot. The other three take effect the next time the app starts.
+
+MODULE_DIR=${0%/*}
+SND_DIR=/data/adb/spoofnewdev
+
+IDS="android_id advertising_id app_set_id widevine_id"
+
+. "$MODULE_DIR/ssaid.sh"
+
+usage() {
+  sed -n '3,11p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+die() {
+  echo "error: $*" >&2
+  exit 1
+}
+
+# ---------------------------------------------------------------------------------------------
+# Values
+# ---------------------------------------------------------------------------------------------
+
+is_hex() {
+  case $1 in
+    '' | *[!0-9a-f]*) return 1 ;;
+  esac
+}
+
+# is_uuid <text>: succeeds when the text is a lowercase UUID.
+is_uuid() {
+  [ ${#1} -eq 36 ] || return 1
+  [ "$(echo "$1" | cut -c9,14,19,24 | tr -d '\n')" = "----" ] || return 1
+  is_hex "$(echo "$1" | tr -d '-')"
+}
+
+random_hex() {
+  od -An -N"$1" -tx1 /dev/urandom | tr -d ' \n'
+}
+
+# random_uuid: a version 4, variant 1 UUID, the shape of the real ids.
+random_uuid() {
+  hex=$(random_hex 16)
+  variant=$(( (0x${hex:16:1} & 0x3) | 0x8 ))
+  echo "${hex:0:8}-${hex:8:4}-4${hex:13:3}-$(printf '%x' "$variant")${hex:17:3}-${hex:20:12}"
+}
+
+# generate <id>: a fresh valid value.
+generate() {
+  case $1 in
+    android_id) random_hex 8 ;;
+    advertising_id | app_set_id) random_uuid ;;
+    widevine_id) random_hex 32 ;;
+    *) return 1 ;;
+  esac
+}
+
+# check_value <id> <value>: fails when the value does not fit the id.
+check_value() {
+  case $1 in
+    android_id)
+      snd_is_hex16 "$2" || die "android_id must be 16 lowercase hex characters"
+      ;;
+    advertising_id | app_set_id)
+      is_uuid "$2" || die "$1 must be a lowercase UUID"
+      ;;
+    widevine_id)
+      [ ${#2} -eq 64 ] && is_hex "$2" || die "widevine_id must be 64 lowercase hex characters"
+      ;;
+    *)
+      die "unknown id '$1'; choose from: $IDS"
+      ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------------------------
+# Targets
+# ---------------------------------------------------------------------------------------------
+
+# check_package <package>: fails on anything that is not a package name.
+check_package() {
+  [ $# -ge 1 ] || die "missing package"
+  case $1 in
+    '' | *[!A-Za-z0-9_.]*) die "'$1' is not a package name" ;;
+  esac
+}
+
+is_target() {
+  [ -f "$SND_DIR/targets/$1" ]
+}
+
+require_target() {
+  is_target "$1" || die "$1 is not a target"
+}
+
+# set_value <package> <id> <value>: writes one line of the target file.
+set_value() {
+  file="$SND_DIR/targets/$1"
+  [ -f "$file" ] && grep -v "^$2=" "$file" > "$file.tmp"
+  echo "$2=$3" >> "$file.tmp"
+  mv "$file.tmp" "$file"
+  chmod 644 "$file"
+}
+
+# get_value <package> <id>: the configured value, or nothing.
+get_value() {
+  sed -n "s/^$2=//p" "$SND_DIR/targets/$1" 2>/dev/null | head -n 1
+}
+
+# apply_android_id <package>: writes the configured android id into the settings
+# file. Prints what was done, or nothing when the package has none or is not installed.
+apply_android_id() {
+  value=$(get_value "$1" android_id)
+  [ -n "$value" ] || return 0
+  snd_ssaid_apply "$1" "$value"
+}
+
+# ---------------------------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------------------------
+
+cmd_list() {
+  for package in $(pm list packages -3 --user 0 | sed 's/^package://' | sort); do
+    if is_target "$package"; then
+      echo "* $package"
+    else
+      echo "  $package"
+    fi
+  done
+}
+
+cmd_enable() {
+  check_package "$@"
+  package=$1
+  if is_target "$package"; then
+    echo "$package is already a target:"
+    cmd_show "$package"
+    return
+  fi
+  mkdir -p "$SND_DIR/targets"
+  chmod 755 "$SND_DIR" "$SND_DIR/targets"
+  : > "$SND_DIR/targets/$package"
+  for id in $IDS; do
+    set_value "$package" "$id" "$(generate "$id")"
+  done
+
+  echo "$package is now a target:"
+  cmd_show "$package"
+  apply_android_id "$package"
+  echo "reboot to apply the android id; the other ids apply the next time the app starts"
+}
+
+cmd_disable() {
+  check_package "$@"
+  package=$1
+  require_target "$package"
+
+  snd_ssaid_restore "$package"
+  rm -f "$SND_DIR/targets/$package"
+  echo "$package is no longer a target. Reboot to restore its android id."
+}
+
+cmd_roll() {
+  check_package "$@"
+  package=$1
+  require_target "$package"
+  shift
+  [ $# -gt 0 ] || set -- $IDS
+
+  rolled_android_id=no
+  for id in "$@"; do
+    value=$(generate "$id") || die "unknown id '$id'; choose from: $IDS"
+    set_value "$package" "$id" "$value"
+    echo "$id=$value"
+    [ "$id" = android_id ] && rolled_android_id=yes
+  done
+  if [ "$rolled_android_id" = yes ]; then
+    apply_android_id "$package"
+    echo "reboot to apply the android id"
+  fi
+}
+
+cmd_set() {
+  check_package "$@"
+  package=$1
+  require_target "$package"
+  [ $# -eq 2 ] || die "usage: cli set <package> <id>=<value>"
+
+  id=${2%%=*}
+  value=${2#*=}
+  [ "$id" != "$2" ] || die "usage: cli set <package> <id>=<value>"
+  check_value "$id" "$value"
+  set_value "$package" "$id" "$value"
+  echo "$id=$value"
+  if [ "$id" = android_id ]; then
+    apply_android_id "$package"
+    echo "reboot to apply the android id"
+  fi
+}
+
+cmd_show() {
+  check_package "$@"
+  package=$1
+  require_target "$package"
+  for id in $IDS; do
+    echo "$id=$(get_value "$package" "$id")"
+  done
+}
+
+cmd_apply() {
+  if [ $# -gt 0 ]; then
+    check_package "$@"
+    require_target "$1"
+    output=$(apply_android_id "$1")
+  else
+    output=$(for target in "$SND_DIR"/targets/*; do
+      [ -f "$target" ] && apply_android_id "${target##*/}"
+    done)
+  fi
+  if [ -n "$output" ]; then
+    echo "$output"
+    echo "reboot to apply the android ids"
+  else
+    echo "nothing to apply: no target has an android id, or none of them is installed"
+  fi
+}
+
+cmd_status() {
+  echo "module: $(sed -n 's/^version=//p' "$MODULE_DIR/module.prop" 2>/dev/null)"
+  if ls /data/adb/modules/*/zygisk >/dev/null 2>&1 || [ -d /data/adb/modules/zygisksu ]; then
+    echo "zygisk: present"
+  else
+    echo "zygisk: not found (the advertising id, app set id and widevine id need it)"
+  fi
+  for target in "$SND_DIR"/targets/*; do
+    [ -f "$target" ] || continue
+    package=${target##*/}
+    echo "target: $package"
+    cmd_show "$package"
+    for user in $(snd_users_of "$package"); do
+      app_id=$(snd_app_id "$user" "$package")
+      echo "android_id on disk (user $user, app id $app_id): $(snd_ssaid_disk_value "$user" "$app_id")"
+    done
+  done
+}
+
+cmd_log() {
+  logcat -d -t 500 -s SpoofNewDev SpoofNewDevProbe 2>/dev/null | tail -n "${1:-40}"
+}
+
+# ---------------------------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------------------------
+
+[ "$(id -u)" -eq 0 ] || die "run as root"
+mkdir -p "$SND_DIR"
+chmod 755 "$SND_DIR"
+
+[ $# -ge 1 ] || {
+  usage
+  exit 1
+}
+
+command=$1
+# Android's shell has no "${@:2}", so the command is taken off before dispatching.
+shift
+
+case $command in
+  list) cmd_list "$@" ;;
+  enable) cmd_enable "$@" ;;
+  disable) cmd_disable "$@" ;;
+  roll) cmd_roll "$@" ;;
+  set) cmd_set "$@" ;;
+  show) cmd_show "$@" ;;
+  apply) cmd_apply "$@" ;;
+  status) cmd_status "$@" ;;
+  log) cmd_log "$@" ;;
+  -h | --help | help) usage ;;
+  *)
+    usage
+    die "unknown command '$command'"
+    ;;
+esac

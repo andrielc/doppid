@@ -1,0 +1,315 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>SpoofNewDev</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --accent: #3b82f6;
+        --danger: #dc2626;
+        --muted: color-mix(in srgb, currentColor 55%, transparent);
+        --line: color-mix(in srgb, currentColor 14%, transparent);
+      }
+
+      body {
+        margin: 0;
+        padding: 16px;
+        font: 15px/1.5 system-ui, sans-serif;
+      }
+
+      h1 {
+        margin: 0;
+        font-size: 22px;
+      }
+
+      h2 {
+        margin: 24px 0 8px;
+        font-size: 16px;
+      }
+
+      p {
+        margin: 4px 0 16px;
+      }
+
+      .muted {
+        color: var(--muted);
+      }
+
+      input,
+      button {
+        font: inherit;
+        color: inherit;
+      }
+
+      input[type="search"],
+      button {
+        padding: 8px 12px;
+        border-radius: 8px;
+        border: 1px solid var(--line);
+        background: transparent;
+      }
+
+      input[type="search"] {
+        flex: 1;
+        min-width: 0;
+      }
+
+      input[type="checkbox"] {
+        flex: none;
+        width: 20px;
+        height: 20px;
+        margin: 0;
+      }
+
+      button:enabled {
+        cursor: pointer;
+      }
+
+      button:disabled {
+        opacity: 0.45;
+      }
+
+      .primary {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: #fff;
+      }
+
+      .danger {
+        color: var(--danger);
+      }
+
+      .row {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+        flex-wrap: wrap;
+      }
+
+      ul {
+        list-style: none;
+        margin: 8px 0;
+        padding: 0;
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        overflow: hidden;
+      }
+
+      li {
+        display: flex;
+        gap: 10px;
+        align-items: center;
+        padding: 8px 12px;
+        border-bottom: 1px solid var(--line);
+      }
+
+      li:last-child {
+        border-bottom: 0;
+      }
+
+      li .name {
+        flex: 1;
+        word-break: break-all;
+      }
+
+      .badge {
+        padding: 1px 8px;
+        border-radius: 999px;
+        font-size: 12px;
+        background: color-mix(in srgb, var(--accent) 18%, transparent);
+      }
+
+      pre {
+        margin: 8px 0 0;
+        padding: 8px 12px;
+        overflow-x: auto;
+        font: 13px/1.5 ui-monospace, monospace;
+        background: color-mix(in srgb, currentColor 6%, transparent);
+        border-radius: 8px;
+      }
+
+      #notice:empty {
+        display: none;
+      }
+
+      #notice {
+        padding: 10px 12px;
+        border-radius: 8px;
+        background: color-mix(in srgb, var(--accent) 14%, transparent);
+      }
+    </style>
+  </head>
+  <body>
+    <h1>SpoofNewDev</h1>
+    <p class="muted">
+      Gives a chosen app a different device identity. The android id is applied at boot; the
+      advertising id, the app set id and the Widevine device id apply the next time the app starts.
+    </p>
+
+    <div id="notice"></div>
+
+    <h2>Apps</h2>
+    <div class="row">
+      <input id="filter" type="search" placeholder="Filter packages" />
+      <button id="reload">Reload</button>
+    </div>
+    <ul id="apps"></ul>
+    <div class="row">
+      <button id="enable" class="primary" disabled>Spoof selected</button>
+      <button id="roll" disabled>New ids for selected</button>
+      <button id="disable" class="danger" disabled>Stop spoofing selected</button>
+    </div>
+
+    <h2>Targets</h2>
+    <div id="targets" class="muted">None.</div>
+
+    <script>
+      // The manager exposes a single bridge object, `ksu`. `exec` takes a command line,
+      // an options object and the name of a callback that receives the result. The tool
+      // goes through `sh`: the installer does not keep the executable bit of the zip.
+      const CLI = "sh /data/adb/modules/spoofnewdev/cli";
+      const IDS = ["android_id", "advertising_id", "app_set_id", "widevine_id"];
+
+      let callbacks = 0;
+      let targets = [];
+
+      function run(command) {
+        return new Promise((resolve, reject) => {
+          const name = `spoofnewdev_${Date.now()}_${callbacks++}`;
+          window[name] = (errno, stdout, stderr) => {
+            delete window[name];
+            errno === 0 ? resolve(stdout) : reject(new Error(stderr || stdout || `exit ${errno}`));
+          };
+          try {
+            window.ksu.exec(command, "{}", name);
+          } catch (error) {
+            delete window[name];
+            reject(error);
+          }
+        });
+      }
+
+      function quote(text) {
+        return `'${text.replace(/'/g, `'\\''`)}'`;
+      }
+
+      function selected() {
+        return [...document.querySelectorAll("#apps input:checked")].map((input) => input.value);
+      }
+
+      function updateButtons() {
+        const count = selected().length;
+        for (const id of ["enable", "roll", "disable"]) {
+          document.getElementById(id).disabled = count === 0;
+        }
+      }
+
+      function notice(text, isError = false) {
+        const element = document.getElementById("notice");
+        element.textContent = text;
+        element.style.background = isError
+          ? "color-mix(in srgb, var(--danger) 14%, transparent)"
+          : "";
+      }
+
+      async function loadApps() {
+        const filter = document.getElementById("filter").value.trim();
+        const listing = await run(`${CLI} list`);
+        const list = document.getElementById("apps");
+        list.replaceChildren();
+
+        for (const line of listing.split("\n")) {
+          const match = line.match(/^([* ])\s+(\S+)$/);
+          if (!match || (filter && !match[2].includes(filter))) {
+            continue;
+          }
+          const item = document.createElement("li");
+          const input = document.createElement("input");
+          input.type = "checkbox";
+          input.value = match[2];
+          input.setAttribute("aria-label", match[2]);
+          input.addEventListener("change", updateButtons);
+
+          const name = document.createElement("span");
+          name.textContent = match[2];
+          name.className = "name";
+
+          item.append(input, name);
+          if (match[1] === "*") {
+            const badge = document.createElement("span");
+            badge.className = "badge";
+            badge.textContent = "target";
+            item.append(badge);
+          }
+          list.append(item);
+        }
+        if (list.children.length === 0) {
+          const item = document.createElement("li");
+          item.className = "muted";
+          item.textContent = "No apps.";
+          list.append(item);
+        }
+        updateButtons();
+      }
+
+      async function loadTargets() {
+        targets = [];
+        const listing = await run(`${CLI} list`);
+        for (const line of listing.split("\n")) {
+          if (line.startsWith("*")) {
+            const pkg = line.slice(3).trim();
+            targets.push([pkg, await run(`${CLI} show ${quote(pkg)}`)]);
+          }
+        }
+
+        const container = document.getElementById("targets");
+        container.replaceChildren();
+        container.classList.toggle("muted", targets.length === 0);
+        if (targets.length === 0) {
+          container.textContent = "None.";
+          return;
+        }
+        for (const [pkg, values] of targets) {
+          const block = document.createElement("details");
+          const summary = document.createElement("summary");
+          summary.textContent = pkg;
+          const pre = document.createElement("pre");
+          pre.textContent = values.trimEnd();
+          block.append(summary, pre);
+          container.append(block);
+        }
+      }
+
+      async function refresh() {
+        try {
+          await loadApps();
+          await loadTargets();
+        } catch (error) {
+          notice(`Could not run the module's tool: ${error.message}`, true);
+        }
+      }
+
+      async function act(command, packages, done) {
+        const output = [];
+        for (const pkg of packages) {
+          output.push(await run(`${CLI} ${command} ${quote(pkg)}`));
+        }
+        await refresh();
+        notice(done(output.join("\n")));
+      }
+
+      document.getElementById("enable").onclick = () =>
+        act("enable", selected(), (out) => `Spoofing. Reboot to apply the android ids.\n${out}`);
+      document.getElementById("disable").onclick = () =>
+        act("disable", selected(), (out) => `Stopped. Reboot to restore the android ids.\n${out}`);
+      document.getElementById("roll").onclick = () => act("roll", selected(), (out) => `New ids.\n${out}`);
+      document.getElementById("reload").onclick = refresh;
+      document.getElementById("filter").oninput = loadApps;
+
+      window.ksu?.enableEdgeToEdge?.(true);
+      refresh();
+    </script>
+  </body>
+</html>

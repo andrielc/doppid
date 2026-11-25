@@ -1,0 +1,8 @@
+out/
+*.zip
+*.apk
+*.dex
+*.class
+*.so
+*.keystore
+.DS_Store
