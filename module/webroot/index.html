@@ -64,6 +64,10 @@
         margin: 0;
       }
 
+      label {
+        user-select: none;
+      }
+
       button:enabled {
         cursor: pointer;
       }
@@ -122,6 +126,16 @@
         background: color-mix(in srgb, var(--accent) 18%, transparent);
       }
 
+      .badge.other {
+        color: var(--muted);
+        background: var(--tint);
+      }
+
+      #show-all {
+        width: 18px;
+        height: 18px;
+      }
+
       pre {
         margin: 8px 0 0;
         padding: 8px 12px;
@@ -177,6 +191,10 @@
     <div class="row">
       <input id="filter" type="search" placeholder="Filter packages" />
       <button id="reload">Reload</button>
+    </div>
+    <div class="row">
+      <input id="show-all" type="checkbox" />
+      <label for="show-all">Show the apps installed another way</label>
     </div>
     <ul id="apps"></ul>
     <div class="row">
@@ -242,12 +260,14 @@
 
       async function loadApps() {
         const filter = document.getElementById("filter").value.trim();
-        const listing = await run(`${CLI} list`);
+        // By default only the apps from the Play Store are listed.
+        const scope = document.getElementById("show-all").checked ? " --all" : "";
+        const listing = await run(`${CLI} list${scope}`);
         const list = document.getElementById("apps");
         list.replaceChildren();
 
         for (const line of listing.split("\n")) {
-          const match = line.match(/^([* ])\s+(\S+)$/);
+          const match = line.match(/^([* ])\s+(\S+)(?:\s+(\S+))?$/);
           if (!match || (filter && !match[2].includes(filter))) {
             continue;
           }
@@ -269,6 +289,12 @@
             badge.textContent = "target";
             item.append(badge);
           }
+          if (match[3] && match[3] !== "play") {
+            const badge = document.createElement("span");
+            badge.className = "badge other";
+            badge.textContent = match[3] === "-" ? "no installer" : match[3];
+            item.append(badge);
+          }
           list.append(item);
         }
         if (list.children.length === 0) {
@@ -285,7 +311,7 @@
         const listing = await run(`${CLI} list`);
         for (const line of listing.split("\n")) {
           if (line.startsWith("*")) {
-            const pkg = line.slice(3).trim();
+            const pkg = line.split(/\s+/)[1];
             targets.push([pkg, await run(`${CLI} show ${quote(pkg)}`)]);
           }
         }
@@ -344,6 +370,7 @@
       };
       document.getElementById("reload").onclick = refresh;
       document.getElementById("filter").oninput = loadApps;
+      document.getElementById("show-all").onchange = loadApps;
 
       window.ksu?.enableEdgeToEdge?.(true);
       refresh();

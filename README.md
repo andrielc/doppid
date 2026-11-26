@@ -56,7 +56,8 @@ Or install the zip from the KernelSU or Magisk manager. Reboot to load the modul
 As root, on the device:
 
 ```sh
-sh /data/adb/modules/spoofnewdev/cli list                     # user apps; * marks a target
+sh /data/adb/modules/spoofnewdev/cli list                     # apps from the Play Store; * marks a target
+sh /data/adb/modules/spoofnewdev/cli list --all               # adds the apps installed another way
 sh /data/adb/modules/spoofnewdev/cli enable br.example.app    # the app becomes a target
 sh /data/adb/modules/spoofnewdev/cli show                     # the device ids
 sh /data/adb/modules/spoofnewdev/cli show br.example.app      # the app's android id
@@ -68,9 +69,9 @@ sh /data/adb/modules/spoofnewdev/cli status                   # what is configur
 
 | Command | Does |
 |---|---|
-| `list` | Lists the user apps. A `*` marks a target. |
-| `enable <package>` | Makes the app a target and gives it a new `android_id`. Creates the device ids the first time. |
-| `disable <package>` | Makes the app see its real ids again. |
+| `list [--all]` | Lists the apps installed from the Play Store; `--all` adds the ones installed another way. A `*` marks a target, and each line ends with the installer: `play`, the installer's package, or `-`. |
+| `enable <package>` | Makes the app a target. It gets back the `android_id` it had as a target, or a new one the first time. Creates the device ids the first time. |
+| `disable <package>` | Makes the app see its real ids again. The app's `android_id` is kept, so that enabling it again is a pause and not a new identity. |
 | `renew` | Draws a new set of device ids. Every target reads them at its next start. |
 | `renew <package>` | Draws a new `android_id` for the app. |
 | `set <id>=<value>` | Fixes a device id. |
@@ -81,15 +82,17 @@ sh /data/adb/modules/spoofnewdev/cli status                   # what is configur
 | `trace <package> on\|off` | Logs the Binder traffic of an app. Verbose; meant to learn the layout of a service. |
 | `log` | The module's last lines in logcat. |
 
-Nothing changes by itself. The ids are drawn when an app is first enabled and when `renew` is run, and at no other time.
+Nothing changes by itself. The ids are drawn when a device or an app gets them for the first time and when `renew` is run, and at no other time. Turning an app off and on gives it the same `android_id` back.
 
-The same is available from the module's page in the KernelSU manager: tick the apps and spoof them, give one of them a new `android_id`, stop spoofing them, or renew the ids of the whole phone.
+The same is available from the module's page in the KernelSU manager: tick the apps and spoof them, give one of them a new `android_id`, stop spoofing them, or renew the ids of the whole phone. A checkbox adds the apps that did not come from the Play Store.
 
 The `android_id` needs a reboot. The other three need only the app to start again.
 
 ## Test app
 
 `build.sh` also builds `io.spoofnewdev.test`, which logs every id as an app reads them. Its stand-in for Play Services runs in another process and answers through real Binder calls, with fixed `original-*` values, so any other value can only have come from the module.
+
+The test app is not installed from the Play Store, so it only shows up in `cli list --all`.
 
 ```sh
 ./probe.sh            # the probe's lines

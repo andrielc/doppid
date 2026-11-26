@@ -1,8 +1,10 @@
 #!/system/bin/sh
 # SpoofNewDev command line tool. Run it as root.
 #
-#   cli list                        user apps; * marks a target
-#   cli enable <package>           makes an app a target, with a new android id
+#   cli list [--all]               apps installed from the Play Store; * marks a target.
+#                                   --all adds the ones installed another way
+#   cli enable <package>           makes an app a target. It gets back the android id
+#                                   it had as a target, or a new one the first time
 #   cli disable <package>          makes the app see its real ids again
 #   cli renew                      new device ids, read by every target at its next start
 #   cli renew <package>            new android id for the app
@@ -154,6 +156,20 @@ require_target() {
   is_target "$1" || die "$1 is not a target"
 }
 
+# remember_android_id <package>: keeps the android id the app has as a target, so
+# that enabling the app again gives it the same one. Turning an app off and on is a
+# pause; `renew <package>` is what draws a new id.
+remember_android_id() {
+  value=$(file_get "$SND_DIR/targets/$1" android_id)
+  [ -n "$value" ] && file_set "$SND_DIR/last/$1" android_id "$value"
+}
+
+# remembered_android_id <package>: the android id the app had the last time it was
+# a target, or nothing.
+remembered_android_id() {
+  file_get "$SND_DIR/last/$1" android_id
+}
+
 # apply_android_id <package>: writes the configured android id into the settings
 # file. Prints what was done, or nothing when the package has none or is not installed.
 apply_android_id() {
@@ -177,14 +193,40 @@ forget_device_ids_in_targets() {
 # Commands
 # ---------------------------------------------------------------------------------------------
 
+# user_apps: the apps of the user, one per line as "package installer", sorted by
+# package. The installer is "play" for the Play Store, the installer's package for
+# anything else, and "-" when there is none.
+user_apps() {
+  pm list packages -3 -i --user 0 2>/dev/null |
+    awk '{
+      package = substr($1, 9)
+      installer = ($2 ~ /^installer=/) ? substr($2, 11) : "-"
+      if (installer == "com.android.vending") installer = "play"
+      if (installer == "null" || installer == "") installer = "-"
+      print package, installer
+    }' |
+    sort
+}
+
+# installer_of <package>: "play", the installer's package, or nothing when the app is not installed.
+installer_of() {
+  user_apps | awk -v package="$1" '$1 == package { print $2 }'
+}
+
 cmd_list() {
-  for package in $(pm list packages -3 --user 0 | sed 's/^package://' | sort); do
-    if is_target "$package"; then
-      echo "* $package"
-    else
-      echo "  $package"
-    fi
-  done
+  # Only the apps from the Play Store, unless --all: those are the ones that
+  # belong on the phone as it came.
+  show_all=no
+  [ "${1:-}" = "--all" ] && show_all=yes
+  user_apps |
+    while read -r package installer; do
+      [ "$show_all" = yes ] || [ "$installer" = play ] || continue
+      if is_target "$package"; then
+        echo "* $package $installer"
+      else
+        echo "  $package $installer"
+      fi
+    done
 }
 
 cmd_enable() {
@@ -196,14 +238,20 @@ cmd_enable() {
     return
   fi
   device_ensure
-  mkdir -p "$SND_DIR/targets"
-  chmod 755 "$SND_DIR" "$SND_DIR/targets"
+  mkdir -p "$SND_DIR/targets" "$SND_DIR/last"
+  chmod 755 "$SND_DIR" "$SND_DIR/targets" "$SND_DIR/last"
   : > "$SND_DIR/targets/$package"
-  file_set "$SND_DIR/targets/$package" android_id "$(generate android_id)"
+  android_id=$(remembered_android_id "$package")
+  file_set "$SND_DIR/targets/$package" android_id "${android_id:-$(generate android_id)}"
+  remember_android_id "$package"
 
   echo "$package is now a target:"
   cmd_show "$package"
   apply_android_id "$package"
+  installer=$(installer_of "$package")
+  if [ -n "$installer" ] && [ "$installer" != play ]; then
+    echo "installed by: $installer. Apps that check Play Integrity only recognize installs from the Play Store."
+  fi
   echo "reboot to apply the android id; the device ids apply the next time the app starts"
 }
 
@@ -212,6 +260,7 @@ cmd_disable() {
   package=$1
   require_target "$package"
 
+  remember_android_id "$package"
   snd_ssaid_restore "$package"
   rm -f "$SND_DIR/targets/$package"
   echo "$package is no longer a target. Reboot to restore its android id."
@@ -234,6 +283,7 @@ cmd_renew() {
   require_target "$package"
   value=$(generate android_id)
   file_set "$SND_DIR/targets/$package" android_id "$value"
+  remember_android_id "$package"
   echo "android_id=$value"
   apply_android_id "$package"
   echo "reboot to apply the android id"
@@ -268,6 +318,7 @@ cmd_set() {
       [ "$id" = android_id ] || die "an app only has android_id of its own; the other ids belong to the device"
       check_value "$id" "$value"
       file_set "$SND_DIR/targets/$package" "$id" "$value"
+      remember_android_id "$package"
       echo "$id=$value"
       apply_android_id "$package"
       echo "reboot to apply the android id"
