@@ -10,6 +10,8 @@ Built and tested on a Pixel 10, Android 17, KernelSU with Zygisk Next 1.5.3. It 
 
 Security testing of apps that tie an account, or a risk decision, to the device. When a test phone has been flagged by such an app's backend, testing only goes on with a different device identity.
 
+It was built for one such case: an app whose backend had flagged the phone. With the module, the app's data wiped and the rest of the test stack in place, the login that had been refused for two days went through. Several things changed at once, so the module's share in that is not known.
+
 ## What it changes
 
 | Id | Where an app reads it | What the module does | Takes effect |
