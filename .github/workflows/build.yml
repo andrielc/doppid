@@ -38,7 +38,7 @@ jobs:
       - name: Build and check formatting
         run: ./build.sh --check
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: doppid
           path: |
