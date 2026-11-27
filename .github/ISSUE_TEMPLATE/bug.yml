@@ -1,0 +1,58 @@
+name: Bug report
+description: Something does not work on your device
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Run `sh /data/adb/doppid/cli status` first, and `./probe.sh --module`
+        if you can. Paste the output below. The probe prints the spoofed ids, which
+        is expected; remove anything else that is personal before posting.
+
+  - type: input
+    id: version
+    attributes:
+      label: Module version
+      placeholder: "0.1.0"
+    validations:
+      required: true
+
+  - type: input
+    id: device
+    attributes:
+      label: Device and Android version
+      placeholder: "Pixel 10, Android 17"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: manager
+    attributes:
+      label: Root manager
+      options:
+        - KernelSU
+        - Magisk
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: zygisk
+    attributes:
+      label: Zygisk
+      placeholder: "Zygisk Next 1.5.3, or the Zygisk built into the manager"
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Output of `cli status`, `./probe.sh --module`, and any relevant logcat lines.
+      render: shell

@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="io.spoofnewdev.test">
+    package="io.doppid.test">
 
     <application
         android:allowBackup="false"
-        android:label="SpoofNewDev test">
+        android:label="DoppId test">
 
         <activity
             android:exported="true"

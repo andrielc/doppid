@@ -1,4 +1,4 @@
-# Formatting rules for SpoofNewDev. Editors pick them up, and `build.sh --check`
+# Formatting rules for DoppId. Editors pick them up, and `build.sh --check`
 # enforces them.
 #
 # C++ follows LLVM with four-space indents. Java follows Google's style with

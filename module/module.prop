@@ -1,6 +1,6 @@
-id=spoofnewdev
-name=SpoofNewDev
+id=doppid
+name=DoppId
 version=0.1.0
 versionCode=1
-author=SpoofNewDev contributors
-description=Gives a chosen app a different device identity: android id, advertising id, app set id and Widevine device id. Needs Zygisk. Reboot after enabling or disabling an app.
+author=0x88
+description=Gives chosen apps a different device identity: android id, advertising id, app set id and Widevine device id. Needs Zygisk; the app set id needs Android 14. Reboot after enabling or disabling an app.

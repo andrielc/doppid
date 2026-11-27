@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>SpoofNewDev</title>
+    <title>DoppId</title>
     <style>
       :root {
         color-scheme: light dark;
@@ -170,7 +170,7 @@
     </style>
   </head>
   <body>
-    <h1>SpoofNewDev</h1>
+    <h1>DoppId</h1>
     <p class="muted">
       Gives a chosen app a different device identity. The ids stay the same until renewed.
     </p>
@@ -213,14 +213,20 @@
       // The manager exposes a single bridge object, `ksu`. `exec` takes a command line,
       // an options object and the name of a callback that receives the result. The tool
       // goes through `sh`: the installer does not keep the executable bit of the zip.
-      const CLI = "sh /data/adb/modules/spoofnewdev/cli";
+      const CLI = "sh /data/adb/modules/doppid/cli";
 
       let callbacks = 0;
-      let targets = [];
+      let listing = "";
+      let busy = false;
+      let filterTimer = 0;
 
       function run(command) {
         return new Promise((resolve, reject) => {
-          const name = `spoofnewdev_${Date.now()}_${callbacks++}`;
+          if (!window.ksu || typeof window.ksu.exec !== "function") {
+            reject(new Error("this manager does not expose the WebUI bridge"));
+            return;
+          }
+          const name = `doppid_${Date.now()}_${callbacks++}`;
           window[name] = (errno, stdout, stderr) => {
             delete window[name];
             errno === 0 ? resolve(stdout) : reject(new Error(stderr || stdout || `exit ${errno}`));
@@ -245,7 +251,10 @@
       function updateButtons() {
         const count = selected().length;
         for (const id of ["enable", "renew-android", "disable"]) {
-          document.getElementById(id).disabled = count === 0;
+          document.getElementById(id).disabled = busy || count === 0;
+        }
+        for (const id of ["renew", "reload"]) {
+          document.getElementById(id).disabled = busy;
         }
       }
 
@@ -253,46 +262,53 @@
         document.getElementById("notice").textContent = text;
       }
 
-      async function loadDevice() {
-        const ids = await run(`${CLI} show`);
-        document.getElementById("device").textContent = ids.trimEnd();
+      // list prints "  package installer", or "* package installer" for a target.
+      function apps() {
+        const out = [];
+        for (const line of listing.split("\n")) {
+          const match = line.match(/^([* ])\s+(\S+)(?:\s+(\S+))?$/);
+          if (match) {
+            out.push({ target: match[1] === "*", pkg: match[2], installer: match[3] || "-" });
+          }
+        }
+        return out;
       }
 
-      async function loadApps() {
+      function renderApps() {
         const filter = document.getElementById("filter").value.trim();
-        // By default only the apps from the Play Store are listed.
-        const scope = document.getElementById("show-all").checked ? " --all" : "";
-        const listing = await run(`${CLI} list${scope}`);
+        const showAll = document.getElementById("show-all").checked;
         const list = document.getElementById("apps");
         list.replaceChildren();
 
-        for (const line of listing.split("\n")) {
-          const match = line.match(/^([* ])\s+(\S+)(?:\s+(\S+))?$/);
-          if (!match || (filter && !match[2].includes(filter))) {
+        for (const app of apps()) {
+          if (!showAll && app.installer !== "play") {
+            continue;
+          }
+          if (filter && !app.pkg.includes(filter)) {
             continue;
           }
           const item = document.createElement("li");
           const input = document.createElement("input");
           input.type = "checkbox";
-          input.value = match[2];
-          input.setAttribute("aria-label", match[2]);
+          input.value = app.pkg;
+          input.setAttribute("aria-label", app.pkg);
           input.addEventListener("change", updateButtons);
 
           const name = document.createElement("span");
-          name.textContent = match[2];
+          name.textContent = app.pkg;
           name.className = "name";
 
           item.append(input, name);
-          if (match[1] === "*") {
+          if (app.target) {
             const badge = document.createElement("span");
             badge.className = "badge";
             badge.textContent = "target";
             item.append(badge);
           }
-          if (match[3] && match[3] !== "play") {
+          if (app.installer !== "play") {
             const badge = document.createElement("span");
             badge.className = "badge other";
-            badge.textContent = match[3] === "-" ? "no installer" : match[3];
+            badge.textContent = app.installer === "-" ? "no installer" : app.installer;
             item.append(badge);
           }
           list.append(item);
@@ -306,15 +322,13 @@
         updateButtons();
       }
 
-      async function loadTargets() {
-        targets = [];
-        const listing = await run(`${CLI} list`);
-        for (const line of listing.split("\n")) {
-          if (line.startsWith("*")) {
-            const pkg = line.split(/\s+/)[1];
-            targets.push([pkg, await run(`${CLI} show ${quote(pkg)}`)]);
-          }
-        }
+      async function loadDevice() {
+        const ids = await run(`${CLI} show`);
+        document.getElementById("device").textContent = ids.trimEnd();
+      }
+
+      async function renderTargets() {
+        const targets = apps().filter((app) => app.target);
 
         const container = document.getElementById("targets");
         container.replaceChildren();
@@ -323,54 +337,78 @@
           container.textContent = "None.";
           return;
         }
-        for (const [pkg, ids] of targets) {
+        for (const app of targets) {
           const block = document.createElement("details");
           const summary = document.createElement("summary");
-          summary.textContent = pkg;
+          summary.textContent = app.pkg;
           const pre = document.createElement("pre");
-          pre.textContent = ids.trimEnd();
+          pre.textContent = (await run(`${CLI} show ${quote(app.pkg)}`)).trimEnd();
           block.append(summary, pre);
           container.append(block);
         }
       }
 
+      // One listing feeds the apps and the targets; list --all is the only scope
+      // that has every target, whatever installed it.
       async function refresh() {
+        notice("");
         try {
           await loadDevice();
-          await loadApps();
-          await loadTargets();
+          listing = await run(`${CLI} list --all`);
+          renderApps();
+          await renderTargets();
         } catch (error) {
           notice(`Could not run the module's tool: ${error.message}`);
         }
       }
 
       async function act(command, packages) {
-        const output = [];
-        for (const pkg of packages) {
-          output.push(await run(`${CLI} ${command} ${quote(pkg)}`));
+        if (busy || packages.length === 0) {
+          return;
         }
-        await refresh();
-        notice(output.join("\n"));
+        busy = true;
+        updateButtons();
+        const output = [];
+        try {
+          for (const pkg of packages) {
+            output.push(await run(`${CLI} ${command} ${quote(pkg)}`));
+          }
+          await refresh();
+          notice(output.join("\n"));
+        } catch (error) {
+          notice(`Could not run the module's tool: ${error.message}`);
+        } finally {
+          busy = false;
+          updateButtons();
+        }
       }
 
       document.getElementById("enable").onclick = () => act("enable", selected());
       document.getElementById("disable").onclick = () => act("disable", selected());
       document.getElementById("renew-android").onclick = () => act("renew", selected());
       document.getElementById("renew").onclick = async () => {
-        if (!window.confirm("Give the whole phone a new set of device ids?")) {
+        if (busy || !window.confirm("Give the whole phone a new set of device ids?")) {
           return;
         }
+        busy = true;
+        updateButtons();
         try {
           const output = await run(`${CLI} renew`);
           await refresh();
           notice(output);
         } catch (error) {
           notice(`Could not run the module's tool: ${error.message}`);
+        } finally {
+          busy = false;
+          updateButtons();
         }
       };
       document.getElementById("reload").onclick = refresh;
-      document.getElementById("filter").oninput = loadApps;
-      document.getElementById("show-all").onchange = loadApps;
+      document.getElementById("filter").oninput = () => {
+        clearTimeout(filterTimer);
+        filterTimer = setTimeout(renderApps, 250);
+      };
+      document.getElementById("show-all").onchange = renderApps;
 
       window.ksu?.enableEdgeToEdge?.(true);
       refresh();

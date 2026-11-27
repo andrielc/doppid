@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="320" viewBox="0 0 1280 320" role="img" aria-labelledby="title desc">
+  <title id="title">DoppId</title>
+  <desc id="desc">Per-app device identity for rooted Android: android_id, advertising ID, app set ID and Widevine device ID.</desc>
+
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#070b16"/>
+      <stop offset="0.55" stop-color="#0b1224"/>
+      <stop offset="1" stop-color="#101a36"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#5eead4"/>
+      <stop offset="1" stop-color="#60a5fa"/>
+    </linearGradient>
+    <linearGradient id="card" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0d1730" stop-opacity="0.96"/>
+      <stop offset="1" stop-color="#0a1124" stop-opacity="0.96"/>
+    </linearGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M32 0H0V32" fill="none" stroke="#ffffff" stroke-opacity="0.045"/>
+    </pattern>
+  </defs>
+
+  <rect width="1280" height="320" fill="url(#bg)"/>
+  <rect width="1280" height="320" fill="url(#grid)"/>
+  <circle cx="1160" cy="40" r="280" fill="#3b82f6" opacity="0.14"/>
+  <circle cx="120" cy="320" r="220" fill="#14b8a6" opacity="0.10"/>
+  <circle cx="720" cy="300" r="160" fill="#6366f1" opacity="0.07"/>
+
+  <g fill="none" stroke="url(#accent)" stroke-linecap="round">
+    <path d="M1010 18c14 12 22 30 22 50" stroke-width="2" opacity="0.35"/>
+    <path d="M980 8c26 20 42 52 42 86" stroke-width="2" opacity="0.20"/>
+    <path d="M1230 250c-10 16-16 34-16 52" stroke-width="2" opacity="0.25"/>
+  </g>
+
+  <text x="76" y="150" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="84" font-weight="700" fill="#f8fafc" letter-spacing="-2">Dopp<tspan fill="url(#accent)">Id</tspan></text>
+  <rect x="78" y="172" width="150" height="4" rx="2" fill="url(#accent)"/>
+  <text x="78" y="212" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="22" fill="#93c5fd">Per-app device identity for rooted Android</text>
+
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5">
+    <g>
+      <rect x="76" y="242" width="134" height="34" rx="17" fill="#0f1a33" stroke="#24365c"/>
+      <text x="143" y="264" fill="#cbd5e1" text-anchor="middle">android_id</text>
+    </g>
+    <g>
+      <rect x="220" y="242" width="160" height="34" rx="17" fill="#0f1a33" stroke="#24365c"/>
+      <text x="300" y="264" fill="#cbd5e1" text-anchor="middle">advertising ID</text>
+    </g>
+    <g>
+      <rect x="390" y="242" width="134" height="34" rx="17" fill="#0f1a33" stroke="#24365c"/>
+      <text x="457" y="264" fill="#cbd5e1" text-anchor="middle">app set ID</text>
+    </g>
+    <g>
+      <rect x="534" y="242" width="122" height="34" rx="17" fill="#0f1a33" stroke="#24365c"/>
+      <text x="595" y="264" fill="#cbd5e1" text-anchor="middle">Widevine</text>
+    </g>
+  </g>
+
+  <g>
+    <rect x="884" y="52" width="324" height="216" rx="22" fill="url(#card)" stroke="#22304f"/>
+    <text x="908" y="86" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#64748b" letter-spacing="1.6">DEVICE IDENTITY</text>
+    <g fill="none" stroke="url(#accent)" stroke-linecap="round" opacity="0.75">
+      <path d="M1160 90c-8-6-12-15-12-25" stroke-width="1.8"/>
+      <path d="M1172 94c-11-8-17-19-17-31" stroke-width="1.8" opacity="0.6"/>
+      <path d="M1148 86c-5-4-8-9-8-15" stroke-width="1.8" opacity="0.45"/>
+    </g>
+
+    <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
+      <text x="908" y="118" font-size="9.5" fill="#64748b" letter-spacing="1.2">ANDROID_ID</text>
+      <text x="908" y="136" font-size="13" fill="#e2e8f0">8f3a1c9d4b2e7a06</text>
+
+      <text x="908" y="158" font-size="9.5" fill="#64748b" letter-spacing="1.2">ADVERTISING ID</text>
+      <text x="908" y="176" font-size="13" fill="#e2e8f0">a5ca9cca-5c02-4b7c...</text>
+
+      <text x="908" y="198" font-size="9.5" fill="#64748b" letter-spacing="1.2">APP SET ID</text>
+      <text x="908" y="216" font-size="13" fill="#e2e8f0">fda94eef-3a39-4b87...</text>
+
+      <text x="908" y="238" font-size="9.5" fill="#64748b" letter-spacing="1.2">WIDEVINE</text>
+      <text x="908" y="256" font-size="13" fill="#e2e8f0">71183de8fef1962a...</text>
+    </g>
+  </g>
+
+  <text x="78" y="302" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" fill="#64748b">arm64  /  Zygisk API 4  /  Android 8+  /  KernelSU + Magisk</text>
+  <text x="1202" y="302" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" fill="#64748b" text-anchor="end">one device, many apps</text>
+</svg>

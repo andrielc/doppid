@@ -1,0 +1,70 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install the SDK packages the build pins
+        run: |
+          yes | sdkmanager --licenses >/dev/null
+          sdkmanager --install "platforms;android-36" "build-tools;36.0.0" "ndk;29.0.14206865"
+
+      - name: Unit tests
+        run: ./tests/run.sh
+
+      # The manager reads this URL from module.prop, so the release build bakes it
+      # in. The source tree has no URL that would be wrong for another fork.
+      - name: Build
+        env:
+          DOPP_UPDATE_JSON: https://github.com/${{ github.repository }}/releases/latest/download/updates.json
+        run: ./build.sh --check
+
+      - name: Check the tag and read the version
+        run: |
+          version=$(sed -n 's/^version=//p' module/module.prop)
+          code=$(sed -n 's/^versionCode=//p' module/module.prop)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "tag $GITHUB_REF_NAME does not match module.prop version $version" >&2
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "CODE=$code" >> "$GITHUB_ENV"
+
+      - name: Write the update metadata
+        run: |
+          cat > updates.json <<EOF
+          {
+            "version": "$VERSION",
+            "versionCode": $CODE,
+            "zipUrl": "https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/doppid-v$VERSION.zip",
+            "changelog": "https://raw.githubusercontent.com/${{ github.repository }}/main/CHANGELOG.md"
+          }
+          EOF
+
+      - name: Checksums
+        run: sha256sum out/doppid-v*.zip out/doppid-test.apk > out/SHA256SUMS
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            out/doppid-v*.zip
+            out/doppid-test.apk
+            out/SHA256SUMS
+            updates.json
+          generate_release_notes: true

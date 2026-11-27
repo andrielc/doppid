@@ -1,4 +1,4 @@
-package io.spoofnewdev.test;
+package io.doppid.test;
 
 import android.app.Activity;
 import android.media.MediaDrm;
@@ -12,7 +12,7 @@ import java.util.UUID;
  * Prints to logcat every device id the module changes, exactly as an app reads them. Trigger it
  * with:
  *
- * <pre>adb shell am start -n io.spoofnewdev.test/.ProbeActivity</pre>
+ * <pre>adb shell am start -n io.doppid.test/.ProbeActivity</pre>
  *
  * <p>The activity is transparent and closes by itself when the probe is done. It is an activity,
  * and not a receiver, because only an activity is allowed to bind to the stand-in service.
@@ -22,7 +22,7 @@ import java.util.UUID;
  * the module's hook.
  */
 public final class ProbeActivity extends Activity {
-    private static final String TAG = "SpoofNewDevProbe";
+    private static final String TAG = "DoppIdProbe";
 
     /** UUID of the Widevine DRM scheme. */
     private static final UUID WIDEVINE = new UUID(0xEDEF8BA979D64ACEL, 0xA3C827DCD51D21EDL);

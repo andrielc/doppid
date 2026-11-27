@@ -1,8 +1,8 @@
-// SpoofNewDev, Zygisk part.
+// DoppId, Zygisk part.
 //
 // Gives one chosen app a different device identity without touching any other
 // process on the phone. Nothing happens unless the process being started belongs
-// to a package that has a file under /data/adb/spoofnewdev/targets/.
+// to a package that has a file under /data/adb/doppid/targets/.
 //
 // Everything is done with the JNI hooks of the Zygisk API, on native methods of
 // the framework. Nothing is injected into the app's Java code: no dex, no change
@@ -47,9 +47,9 @@ using zygisk::ModuleBase;
 
 namespace {
 
-constexpr char kLogTag[] = "SpoofNewDev";
-constexpr char kDataDir[] = "/data/adb/spoofnewdev";
-constexpr char kTargetDir[] = "/data/adb/spoofnewdev/targets";
+constexpr char kLogTag[] = "DoppId";
+constexpr char kDataDir[] = "/data/adb/doppid";
+constexpr char kTargetDir[] = "/data/adb/doppid/targets";
 
 // Play Services names the Binder interfaces involved this way.
 constexpr char kAdvertisingDescriptor[] =
@@ -119,6 +119,19 @@ std::string read_file(const char *path) {
     }
     fclose(file);
     return out;
+}
+
+// whole string to a socket, false on error; a short write is retried.
+bool write_all(int socket, const std::string &data) {
+    size_t sent = 0;
+    while (sent < data.size()) {
+        ssize_t count = write(socket, data.data() + sent, data.size() - sent);
+        if (count <= 0) {
+            return false;
+        }
+        sent += static_cast<size_t>(count);
+    }
+    return true;
 }
 
 // value of `key` in a "key=value" file, or empty
@@ -234,19 +247,21 @@ std::string target_config(zygisk::Api *api, const std::string &process) {
     int socket = api->connectCompanion();
     if (socket >= 0) {
         std::string request = process + "\n";
-        write(socket, request.data(), request.size());
-        shutdown(socket, SHUT_WR);
+        if (write_all(socket, request)) {
+            shutdown(socket, SHUT_WR);
 
-        std::string reply;
-        char buffer[4096];
-        ssize_t count;
-        while ((count = read(socket, buffer, sizeof(buffer))) > 0) {
-            reply.append(buffer, count);
+            std::string reply;
+            char buffer[4096];
+            ssize_t count;
+            while ((count = read(socket, buffer, sizeof(buffer))) > 0) {
+                reply.append(buffer, count);
+            }
+            if (reply.compare(0, 2, "1\n") == 0) {
+                close(socket);
+                return reply.substr(2);
+            }
         }
         close(socket);
-        if (reply.compare(0, 2, "1\n") == 0) {
-            return reply.substr(2);
-        }
     }
 
     std::string target = read_file((std::string(kTargetDir) + "/" + package).c_str());
@@ -272,7 +287,7 @@ void companion_handler(int socket) {
         read_file((std::string(kTargetDir) + "/" + package_of(trim(request))).c_str());
     std::string device = read_file((std::string(kDataDir) + "/device").c_str());
     std::string reply = target.empty() ? "0\n" : "1\n" + device + "\n" + target;
-    write(socket, reply.data(), reply.size());
+    write_all(socket, reply);
 }
 
 REGISTER_ZYGISK_COMPANION(companion_handler)
@@ -322,12 +337,22 @@ Transact gOriginalTransact = nullptr;
 // Members of the framework the hooks need. Resolved once, in preAppSpecialize,
 // where there is no Java frame on the stack.
 struct Framework {
-    jclass parcelClass = nullptr;
     jmethodID marshall = nullptr;
     jmethodID unmarshall = nullptr;
     jmethodID setDataPosition = nullptr;
     jmethodID getInterfaceDescriptor = nullptr;
 } gFramework;
+
+// The method, or nullptr with the exception cleared when it is not there. A missing
+// framework member must leave the module standing aside, not abort the app process.
+jmethodID find_method(JNIEnv *env, jclass clazz, const char *name, const char *signature) {
+    jmethodID method = env->GetMethodID(clazz, name, signature);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return nullptr;
+    }
+    return method;
+}
 
 // Keeps a hook out of calls made from inside itself.
 thread_local bool gInsideHook = false;
@@ -477,6 +502,10 @@ bool rewrite_reply(JNIEnv *env, jobject reply, const std::string &id) {
     put_uuid(bytes, at, id);
 
     auto array = env->NewByteArray(static_cast<jsize>(bytes.size()));
+    if (array == nullptr) {
+        env->ExceptionClear();
+        return false;
+    }
     env->SetByteArrayRegion(array, 0, static_cast<jsize>(bytes.size()), bytes.data());
     env->CallVoidMethod(reply, gFramework.unmarshall, array, 0, static_cast<jsize>(bytes.size()));
     env->CallVoidMethod(reply, gFramework.setDataPosition, 0);
@@ -539,13 +568,17 @@ jboolean binder_transact(JNIEnv *env, jobject proxy, jint code, jobject data, jo
 
 using EnforceInterface = void (*)(JNIEnv *, jclass, jlong, jstring);
 using ReadString16 = jstring (*)(JNIEnv *, jclass, jlong);
+using ReadInt = jint (*)(JNIEnv *, jclass, jlong);
 
 EnforceInterface gOriginalEnforceInterface = nullptr;
 ReadString16 gOriginalReadString16 = nullptr;
+ReadInt gOriginalReadInt = nullptr;
 
 // True, on a thread, between the moment the app set callback's interface is
-// checked and the moment its first string is read.
+// checked and the moment the callback's id is read. The parcel is remembered too:
+// a string read for another parcel must not be touched.
 thread_local bool gInAppSetCallback = false;
+thread_local jlong gAppSetParcel = 0;
 
 void parcel_enforce_interface(JNIEnv *env, jclass clazz, jlong parcel, jstring interface) {
     gOriginalEnforceInterface(env, clazz, parcel, interface);
@@ -554,10 +587,26 @@ void parcel_enforce_interface(JNIEnv *env, jclass clazz, jlong parcel, jstring i
     }
     if (utf16_equals(env, interface, kAppSetCallbackDescriptor)) {
         gInAppSetCallback = true;
+        gAppSetParcel = parcel;
         if (gIdentity.trace) {
             LOGI("%s: app set callback arriving", gIdentity.process.c_str());
         }
     }
+}
+
+// The callback carries the id as a Parcelable: a presence int, then the id. A null
+// result has the int at zero and no string after it, so the flag has to be dropped
+// here, or the next string read on this thread would be taken for the id.
+jint parcel_read_int(JNIEnv *env, jclass clazz, jlong parcel) {
+    jint value = gOriginalReadInt(env, clazz, parcel);
+    if (gInAppSetCallback && parcel == gAppSetParcel && value == 0) {
+        gInAppSetCallback = false;
+        gAppSetParcel = 0;
+        if (gIdentity.trace) {
+            LOGI("%s: app set callback without an id", gIdentity.process.c_str());
+        }
+    }
+    return value;
 }
 
 bool is_uuid(JNIEnv *env, jstring value) {
@@ -580,10 +629,11 @@ bool is_uuid(JNIEnv *env, jstring value) {
 
 jstring parcel_read_string16(JNIEnv *env, jclass clazz, jlong parcel) {
     jstring value = gOriginalReadString16(env, clazz, parcel);
-    if (!gInAppSetCallback) {
+    if (!gInAppSetCallback || parcel != gAppSetParcel) {
         return value;
     }
     gInAppSetCallback = false;
+    gAppSetParcel = 0;
 
     if (gIdentity.trace) {
         LOGI("%s: first string of the app set callback: %d characters%s", gIdentity.process.c_str(),
@@ -601,7 +651,7 @@ jstring parcel_read_string16(JNIEnv *env, jclass clazz, jlong parcel) {
 
 } // namespace
 
-class SpoofNewDevModule : public ModuleBase {
+class DoppIdModule : public ModuleBase {
   public:
     void onLoad(zygisk::Api *api, JNIEnv *env) override {
         api_ = api;
@@ -615,6 +665,9 @@ class SpoofNewDevModule : public ModuleBase {
         std::string process = utf8_of(env_, args->nice_name);
         gIdentity = parse_target(process, target_config(api_, process));
         if (!gIdentity.wantsBinder() && gIdentity.widevineId.empty()) {
+            // Nothing to install here. Let Zygisk unload the module, so that an app
+            // that is not a target does not carry it.
+            api_->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
             return;
         }
 
@@ -637,22 +690,40 @@ class SpoofNewDevModule : public ModuleBase {
 
   private:
     // The framework members a hook needs, resolved while there is no Java frame
-    // on the stack.
-    void resolve_framework() {
+    // on the stack. False when one of them is missing; the hook then stands aside.
+    bool resolve_framework() {
         jclass parcel_class = env_->FindClass("android/os/Parcel");
-        gFramework.marshall = env_->GetMethodID(parcel_class, "marshall", "()[B");
-        gFramework.unmarshall = env_->GetMethodID(parcel_class, "unmarshall", "([BII)V");
-        gFramework.setDataPosition = env_->GetMethodID(parcel_class, "setDataPosition", "(I)V");
+        if (parcel_class == nullptr) {
+            env_->ExceptionClear();
+            return false;
+        }
+        gFramework.marshall = find_method(env_, parcel_class, "marshall", "()[B");
+        gFramework.unmarshall = find_method(env_, parcel_class, "unmarshall", "([BII)V");
+        gFramework.setDataPosition = find_method(env_, parcel_class, "setDataPosition", "(I)V");
         env_->DeleteLocalRef(parcel_class);
 
         jclass proxy_class = env_->FindClass("android/os/BinderProxy");
+        if (proxy_class == nullptr) {
+            env_->ExceptionClear();
+            return false;
+        }
         gFramework.getInterfaceDescriptor =
-            env_->GetMethodID(proxy_class, "getInterfaceDescriptor", "()Ljava/lang/String;");
+            find_method(env_, proxy_class, "getInterfaceDescriptor", "()Ljava/lang/String;");
         env_->DeleteLocalRef(proxy_class);
+
+        return gFramework.marshall != nullptr && gFramework.unmarshall != nullptr &&
+               gFramework.setDataPosition != nullptr &&
+               gFramework.getInterfaceDescriptor != nullptr;
     }
 
     void hook_binder() {
-        resolve_framework();
+        if (!resolve_framework()) {
+            LOGE("%s: the framework members the Binder hooks need are missing, the advertising id "
+                 "is left alone",
+                 gIdentity.process.c_str());
+            gIdentity.advertisingId.clear();
+            return;
+        }
 
         // Android 14 and newer keep the native method behind a Java wrapper, under
         // the name transactNative. Before that, transact itself was native.
@@ -671,32 +742,41 @@ class SpoofNewDevModule : public ModuleBase {
         }
         if (gOriginalTransact == nullptr) {
             LOGE("%s: neither BinderProxy.transactNative nor BinderProxy.transact is native here, "
-                 "advertising id and app set id are left alone",
+                 "the advertising id is left alone",
                  gIdentity.process.c_str());
             gIdentity.advertisingId.clear();
-            gIdentity.appSetId.clear();
         }
     }
 
     void hook_parcel() {
         // Since Android 14 the reading methods of Parcel are Java wrappers over
-        // private static natives that take the native pointer. Before that, the
-        // wrappers themselves were native: enforceInterface and readString16.
+        // private static natives that take the native pointer. Earlier releases use
+        // different, instance natives; there the hooks are not found and the app set
+        // id is left alone.
         JNINativeMethod methods[] = {
             {const_cast<char *>("nativeEnforceInterface"),
              const_cast<char *>("(JLjava/lang/String;)V"),
              reinterpret_cast<void *>(parcel_enforce_interface)},
             {const_cast<char *>("nativeReadString16"), const_cast<char *>("(J)Ljava/lang/String;"),
              reinterpret_cast<void *>(parcel_read_string16)},
+            {const_cast<char *>("nativeReadInt"), const_cast<char *>("(J)I"),
+             reinterpret_cast<void *>(parcel_read_int)},
         };
-        api_->hookJniNativeMethods(env_, "android/os/Parcel", methods, 2);
+        api_->hookJniNativeMethods(env_, "android/os/Parcel", methods, 3);
         gOriginalEnforceInterface = reinterpret_cast<EnforceInterface>(methods[0].fnPtr);
         gOriginalReadString16 = reinterpret_cast<ReadString16>(methods[1].fnPtr);
+        gOriginalReadInt = reinterpret_cast<ReadInt>(methods[2].fnPtr);
         if (gOriginalEnforceInterface == nullptr || gOriginalReadString16 == nullptr) {
             LOGE("%s: Parcel.nativeEnforceInterface or Parcel.nativeReadString16 was not found, "
                  "app set id is left alone",
                  gIdentity.process.c_str());
             gIdentity.appSetId.clear();
+            return;
+        }
+        if (gOriginalReadInt == nullptr) {
+            LOGI("%s: Parcel.nativeReadInt is not native here; a null app set id cannot be told "
+                 "apart from the ones that follow it",
+                 gIdentity.process.c_str());
         }
     }
 
@@ -719,4 +799,4 @@ class SpoofNewDevModule : public ModuleBase {
     JNIEnv *env_ = nullptr;
 };
 
-REGISTER_ZYGISK_MODULE(SpoofNewDevModule)
+REGISTER_ZYGISK_MODULE(DoppIdModule)

@@ -1,9 +1,15 @@
 out/
+.build/
+updates.json
 *.zip
 *.apk
 *.dex
 *.class
 *.so
 *.keystore
+*.idsig
+*.log
+*.swp
 .DS_Store
-.build/
+.idea/
+.vscode/

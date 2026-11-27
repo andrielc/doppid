@@ -1,4 +1,4 @@
-package io.spoofnewdev.test;
+package io.doppid.test;
 
 import android.content.ComponentName;
 import android.content.Context;

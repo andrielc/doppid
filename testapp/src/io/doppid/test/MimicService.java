@@ -1,4 +1,4 @@
-package io.spoofnewdev.test;
+package io.doppid.test;
 
 import android.app.Service;
 import android.content.Intent;
@@ -19,8 +19,8 @@ import android.os.RemoteException;
  * enters the caller: the caller passes a callback, and the service calls it.
  */
 public final class MimicService extends Service {
-    public static final String ACTION_ADVERTISING = "io.spoofnewdev.test.ADVERTISING";
-    public static final String ACTION_APP_SET = "io.spoofnewdev.test.APP_SET";
+    public static final String ACTION_ADVERTISING = "io.doppid.test.ADVERTISING";
+    public static final String ACTION_APP_SET = "io.doppid.test.APP_SET";
 
     public static final String ADVERTISING_DESCRIPTOR =
         "com.google.android.gms.ads.identifier.internal.IAdvertisingIdService";
