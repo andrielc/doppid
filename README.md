@@ -8,6 +8,11 @@
 
 *`android_id` · advertising ID · app set ID · Widevine — for the apps you pick, and for nothing else.*
 
+<img src="docs/demo.gif" width="92%" alt="DoppId on a Pixel 10: an app is enabled, the phone reboots, and the same app reads a different android_id, advertising ID, app set ID and Widevine ID" />
+
+<sub>One app on a Pixel 10, before and after. `io.doppid.test` is the bundled test app;
+its stand-in Play Services returns the fixed originals `1111…` and `2222…`.</sub>
+
 [![Android](https://img.shields.io/badge/Android-8.0%2B-brightgreen?style=for-the-badge&logo=android&logoColor=white)](https://developer.android.com)
 [![Zygisk](https://img.shields.io/badge/Zygisk-API%204-blueviolet?style=for-the-badge)](https://github.com/topjohnwu/Magisk)
 [![KernelSU](https://img.shields.io/badge/KernelSU-Supported-blue?style=for-the-badge)](https://kernelsu.org)
@@ -281,7 +286,7 @@ no worker thread.
 | `module/webroot/` | The manager page |
 | `testapp/` | The test app, and its stand-ins for Play Services |
 | `tests/` | Off-device unit tests |
-| `docs/` | The banner |
+| `docs/` | The banner and the demo GIF |
 | `.github/` | CI and release workflows, issue templates |
 | `build.sh` | Builds the module zip and the test app into `out/` |
 | `install.sh` | Installs the build on the connected device |
