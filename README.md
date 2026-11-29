@@ -286,7 +286,7 @@ no worker thread.
 | `module/webroot/` | The manager page |
 | `testapp/` | The test app, and its stand-ins for Play Services |
 | `tests/` | Off-device unit tests |
-| `docs/` | The banner and the demo GIF |
+| `docs/` | The banner, the demo GIF and the social card |
 | `.github/` | CI and release workflows, issue templates |
 | `build.sh` | Builds the module zip and the test app into `out/` |
 | `install.sh` | Installs the build on the connected device |
